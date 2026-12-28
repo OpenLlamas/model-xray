@@ -32,6 +32,12 @@ export interface BuildCommandInput {
   baseline: string;
   /** 质量题集轮数（1-5，空串=未指定；留空时 --deep 默认 3）。 */
   qualitySamples?: string;
+  /** 同模型参考端点（可选；参考 key 只走环境变量 MODEL_XRAY_REFERENCE_KEY，不进入命令串）。 */
+  referenceBaseUrl?: string;
+  referenceModel?: string;
+  /** 专业统计指纹 opt-in（需同模型参考端点；每侧默认 64 样本，范围 20-400）。 */
+  fingerprint?: boolean;
+  fingerprintSamples?: string;
   deep: boolean;
   dryRun: boolean;
   yes: boolean;
@@ -67,7 +73,11 @@ export interface WebApp {
   extractTokenFromHtml(html: unknown): string | null;
   /** 响应是否为「会话 token 不可用」（403 且 token 相关）→ 允许换 token 重试一次。 */
   isTokenAuthError(status: number, data: unknown): boolean;
+  /** 与 src/probes/logprob.ts canonicalModel 同口径的模型名归一。 */
+  canonicalModelName(model: string): string;
 }
+
+export function canonicalModelName(model: string): string;
 
 /** 价格编辑行（字段均为字符串，空串=未填）；alias 行来自模型清单。 */
 export interface ModelPriceEntry {

@@ -210,8 +210,8 @@ test('non-billing/non-identity dim fails (context/quality) stay score-only, neve
   assert.equal(result.overall, 'warn');
 });
 
-test('分项 fail（45）不得配 pass 总评：任一维度 fail 时整体至少 warn', () => {
-  // 质量 6/12 → fail 50，封顶 45；其余维度满分时几何聚合仍可能 >75。
+test('分项 fail（45）不得配 pass 总评：硬红线把总分压到 45，整体 warn', () => {
+  // 质量 6/12 → fail 50，封顶 45；fail 档位本身就是实锤，不能再靠 45 绕过 <40 硬红线。
   const result = computeTotal([
     outcome('identity', 100),
     outcome('context', 100),
@@ -221,9 +221,24 @@ test('分项 fail（45）不得配 pass 总评：任一维度 fail 时整体至�
     outcome('quality', 45),
     outcome('ttft', null, 'insufficient'),
   ]);
-  assert.ok(result.total !== null && result.total > 75, `total=${result.total}`);
+  assert.equal(result.total, 45, `total=${result.total}`);
   assert.equal(result.scores.find((s) => s.id === 'quality')?.level, 'fail');
   assert.equal(result.overall, 'warn', '「分项 FAIL + 总评 pass」是自相矛盾报告');
+  assert.ok(result.notes.some((n) => n.includes('硬红线') && n.includes('quality 档位 fail')), JSON.stringify(result.notes));
+});
+
+test('分项 fail 但分项分未触顶（42）同样触发硬红线，总分不得超过 45', () => {
+  const result = computeTotal([
+    outcome('identity', 100),
+    outcome('context', 100),
+    outcome('billing', 100),
+    outcome('capability', 100),
+    outcome('tokenizer', 100),
+    { ...outcome('quality', 42), level: 'fail' as const },
+    outcome('ttft', null, 'insufficient'),
+  ]);
+  assert.equal(result.total, 45, `total=${result.total}`);
+  assert.equal(result.overall, 'warn');
 });
 
 test('identity hard fail (明显换壳) forces overall fail', () => {
@@ -240,7 +255,7 @@ test('identity hard fail (明显换壳) forces overall fail', () => {
 
 // ---------- 实锤封顶：定罪维度不保留及格分 ----------
 
-test('实锤 fail 维度分项分与总分均封顶 45（换芯实锤时 billing 残余 70 → 45）', () => {
+test('实锤 fail 维度分项分与总分均封顶 45（billing 70 → 45，硬红线单次封顶）', () => {
   const result = computeTotal([
     outcome('identity', 100),
     outcome('context', 100),
@@ -257,7 +272,11 @@ test('实锤 fail 维度分项分与总分均封顶 45（换芯实锤时 billing
   assert.equal(result.total, 45, `hardFail 时总分同样封顶 45（不通过不得配及格区总分），实得 ${result.total}`);
   assert.equal(result.overall, 'fail');
   assert.ok(result.notes.some((n) => n.includes('实锤封顶')), JSON.stringify(result.notes));
-  assert.ok(result.notes.some((n) => n.includes('可信度总分上限 45')), JSON.stringify(result.notes));
+  assert.ok(
+    result.notes.some((n) => n.includes('硬红线') && n.includes('billing 档位 fail')),
+    JSON.stringify(result.notes),
+  );
+  assert.ok(!result.notes.some((n) => n.includes('可信度总分上限 45')), '总分已被硬红线压到 45，不再重复注记');
 });
 
 test('实锤封顶与 null 总分路径的顺序锁定：唯一 fail 项（70）封顶 45，总分仍 null/不通过', () => {
@@ -356,6 +375,25 @@ test('未声明的 context/capability 不计入覆盖率分母（默认命令仍
   assert.ok(result.notes.some((n) => n.includes('已判定 50/65 权重')), JSON.stringify(result.notes));
 });
 
+test('未声明 capability 时，capability fail 不得触发「标称能力被证伪」封顶', () => {
+  const capabilityFail = {
+    ...outcome('capability', 10),
+    findings: [{ level: 'fail' as const, message: 'capability failed', evidenceIds: [] }],
+  };
+  const result = computeTotal(
+    [
+      outcome('identity', 100),
+      outcome('context', 100),
+      outcome('billing', 100),
+      capabilityFail,
+      outcome('quality', 100),
+    ],
+    { claimedContext: false, expectedCapabilities: [] },
+  );
+  assert.equal(result.total, 100);
+  assert.ok(!result.notes.some((n) => n.includes('标称能力被证伪')), JSON.stringify(result.notes));
+});
+
 test('覆盖率低于 60% 时总分不出（即使核心维度已判定）', () => {
   const result = computeTotal([
     outcome('identity', null, 'insufficient'),
@@ -367,4 +405,107 @@ test('覆盖率低于 60% 时总分不出（即使核心维度已判定）', () 
   // 默认 scope 包含 context/capability：50/90 = 56%
   assert.equal(result.total, null);
   assert.ok(result.notes.some((n) => n.includes('评分覆盖不足')), JSON.stringify(result.notes));
+});
+
+test('opt-in fingerprint 权重为 5，全部可评分维度权重和 100', () => {
+  assert.equal(WEIGHTS.fingerprint, 5);
+  const total =
+    WEIGHTS.billing +
+    WEIGHTS.quality +
+    WEIGHTS.identity +
+    WEIGHTS.context +
+    WEIGHTS.capability +
+    WEIGHTS.tokenizer +
+    WEIGHTS.fingerprint;
+  assert.equal(total, 100);
+});
+
+test('fingerprint 未启用（不在 outcomes 中）不计入权重分母：总分与权重和按原 95 口径归一', () => {
+  const baseOutcomes = [
+    outcome('identity', 100),
+    outcome('context', 90),
+    outcome('billing', 90),
+    outcome('capability', 80),
+    outcome('tokenizer', 80),
+    outcome('quality', 70),
+    outcome('ttft', null, 'insufficient'),
+  ];
+  const result = computeTotal(baseOutcomes);
+  assert.ok(!result.scores.some((s) => s.id === 'fingerprint'));
+  assert.ok(!result.notes.some((n) => n.includes('fingerprint')));
+  assert.ok(result.notes.every((n) => !n.includes('/100')));
+  const expected = Math.round(
+    Math.exp(
+      (15 * Math.log(100) + 15 * Math.log(90) + 25 * Math.log(90) + 10 * Math.log(80) + 5 * Math.log(80) + 25 * Math.log(70)) /
+        95,
+    ),
+  );
+  assert.equal(result.total, expected);
+  assert.ok(expected > 80, `几何均值应远高于硬红线，实得 ${expected}`);
+  // 对照：仅当 fingerprint outcome 显式进入 outcomes 且未判定时，分母才会变成 100（默认路径不发生）。
+  const withUnscoredFp = computeTotal([...baseOutcomes, outcome('fingerprint', null, 'insufficient')]);
+  assert.ok(withUnscoredFp.notes.some((n) => n.includes('95/100 权重')), JSON.stringify(withUnscoredFp.notes));
+});
+
+test('fingerprint 参与几何均值（七维全可评分时分母 100）；fail 触发硬红线 45 但不触发整体 fail', () => {
+  const build = (fpScore: number): ProbeOutcome[] => [
+    outcome('identity', 100),
+    outcome('context', 100),
+    outcome('billing', 100),
+    outcome('capability', 100),
+    outcome('tokenizer', 100),
+    outcome('quality', 100),
+    outcome('fingerprint', fpScore),
+  ];
+
+  const allPass = computeTotal(build(100));
+  assert.equal(allPass.total, 100);
+  assert.equal(allPass.overall, 'pass');
+  assert.ok(allPass.scores.some((s) => s.id === 'fingerprint' && s.weight === 5));
+
+  // 权重 5 的 warn 65：按几何均值拉低总分，不触发硬红线；anyWarn 使总评降到 warn
+  const warn = computeTotal(build(65));
+  assert.equal(warn.total, Math.round(Math.exp((95 * Math.log(100) + 5 * Math.log(65)) / 100)));
+  assert.equal(warn.overall, 'warn');
+  assert.ok(!warn.notes.some((n) => n.includes('硬红线')), JSON.stringify(warn.notes));
+
+  // fingerprint fail → 硬红线封顶 45；fingerprint 不属于 billing/identity，故整体只到 warn（不判不通过）
+  const fail = computeTotal(build(30));
+  assert.equal(fail.total, 45);
+  assert.equal(fail.overall, 'warn');
+  assert.ok(
+    fail.notes.some((n) => n.includes('硬红线触发') && n.includes('fingerprint')),
+    JSON.stringify(fail.notes),
+  );
+});
+
+test('fingerprint insufficient（参考基线不稳特例 level=warn）仍计入覆盖率分母：可把覆盖率压到 60% 以下而不出总分', () => {
+  const scope = { claimedContext: false };
+  const base: ProbeOutcome[] = [
+    outcome('identity', null, 'insufficient'),
+    outcome('capability', null, 'insufficient'),
+    outcome('tokenizer', null, 'insufficient'),
+    outcome('billing', 100),
+    outcome('quality', 100),
+  ];
+  const withoutFp = computeTotal(base, scope);
+  assert.equal(withoutFp.total, 100, JSON.stringify(withoutFp.notes));
+  assert.ok(withoutFp.notes.some((n) => n.includes('已判定 50/80 权重')), JSON.stringify(withoutFp.notes));
+  assert.ok(!withoutFp.notes.some((n) => n.includes('fingerprint')), JSON.stringify(withoutFp.notes));
+
+  const fpUnstable: ProbeOutcome = {
+    id: 'fingerprint',
+    status: 'insufficient',
+    score: null,
+    level: 'warn',
+    headline: '参考端点自身前后半段漂移强显著，基线不稳',
+    findings: [],
+    metrics: { fp_verdict: 'insufficient' },
+  };
+  const withFp = computeTotal([...base, fpUnstable], scope);
+  assert.equal(withFp.total, null, JSON.stringify(withFp.notes));
+  assert.equal(withFp.overall, 'unknown');
+  assert.ok(withFp.notes.some((n) => n.includes('评分覆盖不足')), JSON.stringify(withFp.notes));
+  assert.ok(withFp.notes.some((n) => n.includes('fingerprint')), JSON.stringify(withFp.notes));
+  assert.ok(withFp.scores.some((s) => s.id === 'fingerprint' && s.score === null && s.level === 'warn'));
 });

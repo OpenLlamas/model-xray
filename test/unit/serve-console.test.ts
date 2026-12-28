@@ -131,8 +131,24 @@ test('serve.mjs：buildTestArgs 透传公示价锚点四参数（倍率/quota �
   // 质量题集轮数：WebUI 可直接配置，与 CLI 同域校验（1-5，空串=默认）。
   assert.ok(region.includes('body.qualitySamples'), 'buildTestArgs 未读取 body.qualitySamples');
   assert.ok(region.includes("'--quality-samples'"), 'buildTestArgs 未透传 --quality-samples');
-  assert.ok(region.includes('if (!/^[1-5]$/.test(qualitySamples))'), 'quality-samples 缺 1-5 严格校验');
+  assert.ok(region.includes("qualitySamples !== '' && !/^[1-5]$/.test(qualitySamples)"), 'quality-samples 缺 1-5 严格校验或未把空串按未指定处理');
   assert.ok(region.includes('qualitySamplesInput !== undefined && qualitySamplesInput !== null'), 'quality-samples 非字符串不得静默忽略');
+  // 参考端点 / 专业统计指纹：透传 + 成组/范围校验（参考 key 只走服务端环境变量）。
+  for (const [field, flag] of [
+    ['referenceBaseUrl', '--reference-base-url'],
+    ['referenceModel', '--reference-model'],
+    ['fingerprint', '--fingerprint'],
+    ['fingerprintSamples', '--fingerprint-samples'],
+  ]) {
+    assert.ok(region.includes(`body.${field}`), `buildTestArgs 未读取 body.${field}`);
+    assert.ok(region.includes(`'${flag}'`), `buildTestArgs 未透传 ${flag}`);
+  }
+  assert.ok(region.includes('new URL(referenceBaseUrl)'), 'reference-base-url 缺合法 URL 校验');
+  assert.ok(region.includes('referenceBaseUrl === \'\''), 'reference-base-url 缺空值成组校验');
+  assert.ok(region.includes('fingerprint-samples 必须与 fingerprint 一起使用'), 'fingerprint-samples 缺与 fingerprint 成组校验');
+  assert.ok(!region.includes("'--reference-api-key'"), 'buildTestArgs 不得接收参考端点 key 参数（只走环境变量）');
+  assert.ok(source.includes('process.env.MODEL_XRAY_REFERENCE_KEY'), '控制台日志脱敏应包含参考端点 key 环境变量');
+  assert.ok(source.includes('...process.env'), '子进程必须继承服务端环境变量（MODEL_XRAY_REFERENCE_KEY 由此注入）');
   for (const [field, flag] of [
     ['expectModelRatio', '--expect-model-ratio'],
     ['expectCompletionRatio', '--expect-completion-ratio'],

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { totalAuditCostNote } from '../../src/runner.js';
+import { gatewayDiagnosisNotes, totalAuditCostNote } from '../../src/runner.js';
 import type { EvidenceRecord, ProbeOutcome, Usage } from '../../src/types.js';
 
 function billingOutcome(): ProbeOutcome {
@@ -38,4 +38,35 @@ test('totalAuditCostNote: 汇总全部带 usage 证据，按录入价估算并�
 test('totalAuditCostNote: 无录入价或无 usage 时不编造费用', () => {
   assert.equal(totalAuditCostNote([{ ...billingOutcome(), metrics: {} }], [record(null)]), null);
   assert.equal(totalAuditCostNote([billingOutcome()], [record(null)]), null);
+});
+
+function reasoningOnlyRecord(label: string, reasoningChars: number): EvidenceRecord {
+  return {
+    probe: 'identity',
+    label,
+    response: {
+      status: 200,
+      finishReason: 'stop',
+      textChars: 0,
+      reasoningChars,
+      toolCallCount: 0,
+      usage: null,
+    },
+  } as EvidenceRecord;
+}
+
+test('gatewayDiagnosisNotes: 纯推理响应（textChars=0 但 reasoningChars>0）不算 200 空正文，不得诬告网关无产出', () => {
+  const reasoningOnly = [reasoningOnlyRecord('a', 12), reasoningOnlyRecord('b', 30)];
+  assert.deepEqual(
+    gatewayDiagnosisNotes([], reasoningOnly, 'gpt-4o'),
+    [],
+    `纯推理响应已有产出且已计费，不得触发空正文诊断：${JSON.stringify(gatewayDiagnosisNotes([], reasoningOnly, 'gpt-4o'))}`,
+  );
+
+  const trulyEmpty = [reasoningOnlyRecord('a', 0), reasoningOnlyRecord('b', 0)];
+  const flagged = gatewayDiagnosisNotes([], trulyEmpty, 'gpt-4o');
+  assert.ok(
+    flagged.some((note) => /网关诊断：首查有 2\/2/.test(note)),
+    `真·空正文仍须诊断：${JSON.stringify(flagged)}`,
+  );
 });

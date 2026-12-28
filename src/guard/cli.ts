@@ -1,13 +1,14 @@
 import { parseArgs } from 'node:util';
-import { strictInt } from '../cli.js';
+import { strictInt, hasUserinfoAuthority } from '../cli.js';
 import { parsePriceFlags } from '../price-flags.js';
 import type { ModelPrice } from '../gateway/pricing.js';
 import { supportsColor } from '../color.js';
-import { FingerprintMonitor } from './fingerprint.js';
+import { redactUrl } from '../redact.js';
+import { FingerprintMonitor, StatFingerprintMonitor } from './fingerprint.js';
 import { JournalWriter, type ScoreEntry } from './journal.js';
 import { Reconciler } from './reconcile.js';
 import { Scoreboard, formatScorecard } from './scoreboard.js';
-import { createGuardServer } from './server.js';
+import { createGuardServer, type FingerprintObserver } from './server.js';
 
 const GUARD_HELP = `model-xray guard — 常驻监控：本地透明转发代理，逐请求审计中转站流量
 
@@ -38,20 +39,31 @@ const GUARD_HELP = `model-xray guard — 常驻监控：本地透明转发代理
   --price-output2 <n>         二档输出价（$/M tokens）
   --price-cached-read2 <n>    二档缓存读价（$/M tokens，可不填=按二档输入价）
   --reconcile-minutes <n>     余额对账周期，[0, 1440] 整数分钟（默认 15；0=关闭；仅在提供价格对后生效）
-  --fingerprint-minutes <n>   主动指纹复核周期，[0, 10080] 整数分钟（默认 0=关闭；
-                              开启后每周期真实发起 5+1 次对话请求（--deep 档 8+1），会真实计费）
+  --fingerprint-minutes <n>   身份族指纹复核周期，[0, 10080] 整数分钟（默认 0=关闭；
+                              仅基于模型「自述」的家族集合，不是统计分布指纹；开启后每周期做 5 次自述 + 1 次格式合规
+                              （常见 6 次物理请求；空正文流式回退或 400 去 temperature 重发时物理上界 ≤24 次），会真实计费）
+  --stat-fingerprint-minutes <n> 专业统计指纹审计周期，[0, 10080] 整数分钟（默认 0=关闭；
+                              每周期对观测最多的模型用同模型参考端点做随机数双分辨率 JSD + logprob + 分半有向交互（参考自身显著漂移不裁决主端点）；
+                              每周期逻辑请求 ≤ 2*N + 12（N 默认 64 → ≤140 次，两侧真实计费）；端点接受 temperature 时物理请求同此上界，
+                              若返回 400 拒绝 temperature 触发去参重发则单次逻辑调用至多 2 个物理请求（物理上界 4*N+24 = 280）；提前停止时更少；
+                              结果只写 journal 与 stderr/摘要告警，不进评分卡、不自动拒绝或切换；需 --reference-base-url
+                              且启动环境设置 MODEL_XRAY_REFERENCE_KEY）
+  --stat-fingerprint-samples <n> 统计指纹每侧随机样本数，[20, 400] 整数（默认 64；仅 --stat-fingerprint-minutes>0 时可用）
+  --reference-base-url <url>  统计指纹参考端点（同模型；不得带 query/fragment；仅统计指纹审计开启时可用）
+  --reference-model <id>      参考端点模型名（可选，缺省与观测模型相同；规范化后必须同模型）
   --help                      显示本帮助
 
-密钥：仅读环境变量 MODEL_XRAY_KEY（guard 不提供 --key 旗标，避免 key 进入命令行历史）。
-  PowerShell 示例：$env:MODEL_XRAY_KEY = 'sk-xxx'
-  bash 示例：export MODEL_XRAY_KEY=sk-xxx
+密钥：主端点仅读环境变量 MODEL_XRAY_KEY；统计指纹参考端点仅读环境变量 MODEL_XRAY_REFERENCE_KEY
+（guard 不提供 --key / --reference-api-key 旗标，避免 key 进入命令行历史）。
+  PowerShell 示例：$env:MODEL_XRAY_KEY = 'sk-xxx'; $env:MODEL_XRAY_REFERENCE_KEY = 'sk-ref-xxx'
+  bash 示例：export MODEL_XRAY_KEY=sk-xxx MODEL_XRAY_REFERENCE_KEY=sk-ref-xxx
 
 客户端配置指引（启动后横幅会再次打印）:
   1. 把客户端 base-url 改为 http://127.0.0.1:<port>/v1（--base-url 带不带 /v1 均可：与 --base-url
      完整路径前缀重复的部分自动去重；--base-url 不得带 query/fragment）
   2. 把客户端 API key 设为与 MODEL_XRAY_KEY 相同的值（不一致的请求会被 401 拒绝，不转发）
 
-Exit codes: 0 正常退出 · 1 端口占用/启动失败 · 2 参数/环境错误
+Exit codes: 0 正常退出 · 1 端口占用/启动失败/退出清理失败 · 2 参数/环境错误
 `;
 
 /**
@@ -79,6 +91,10 @@ export async function runGuard(args: string[]): Promise<number> {
         'price-cached-read2': { type: 'string' },
         'reconcile-minutes': { type: 'string' },
         'fingerprint-minutes': { type: 'string' },
+        'stat-fingerprint-minutes': { type: 'string' },
+        'stat-fingerprint-samples': { type: 'string' },
+        'reference-base-url': { type: 'string' },
+        'reference-model': { type: 'string' },
         help: { type: 'boolean', default: false },
       },
     });
@@ -93,7 +109,7 @@ export async function runGuard(args: string[]): Promise<number> {
     return 0;
   }
 
-  const baseUrl = values['base-url'] ?? '';
+  const baseUrl = (values['base-url'] ?? '').trim();
   if (baseUrl.length === 0) {
     console.error('缺少必填参数 --base-url。');
     console.error('示例：model-xray guard --base-url https://relay.example.com/v1');
@@ -102,17 +118,25 @@ export async function runGuard(args: string[]): Promise<number> {
   try {
     const parsedUrl = new URL(baseUrl);
     if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
-      console.error(`--base-url 协议必须是 http/https。收到：${baseUrl}`);
+      console.error(`--base-url 协议必须是 http/https。收到：${redactUrl(baseUrl)}`);
       console.error('示例：--base-url https://relay.example.com/v1（通常以 /v1 结尾）');
       return 2;
     }
-    if (parsedUrl.search !== '' || parsedUrl.hash !== '') {
-      console.error(`--base-url 不得携带 query 或 fragment（凭证请走环境变量 MODEL_XRAY_KEY）。收到：${baseUrl}`);
+    // 空 query/fragment（`…/v1?`、`…/v1#`）解析后 search/hash 为空串，但拼路径同样会错，故按原串判断。
+    if (parsedUrl.search !== '' || parsedUrl.hash !== '' || baseUrl.includes('?') || baseUrl.includes('#')) {
+      console.error(`--base-url 不得携带 query 或 fragment（凭证请走环境变量 MODEL_XRAY_KEY）。收到：${redactUrl(baseUrl)}`);
+      console.error('示例：--base-url https://relay.example.com/v1');
+      return 2;
+    }
+    // 文案里不写 `user:pass` 字面量：回显断言与外部消费方按「不得出现 user:pass」检查凭据泄露。
+    // 空 userinfo（`https://@host`、`https://:@host`）解析后 username/password 均为空，故按原串 authority 判断。
+    if (parsedUrl.username !== '' || parsedUrl.password !== '' || hasUserinfoAuthority(baseUrl)) {
+      console.error(`--base-url 不得携带 userinfo（用户名/密码 @host）（凭证请走环境变量 MODEL_XRAY_KEY）。收到：${redactUrl(baseUrl)}`);
       console.error('示例：--base-url https://relay.example.com/v1');
       return 2;
     }
   } catch {
-    console.error(`--base-url 不是合法 URL：${baseUrl}`);
+    console.error(`--base-url 不是合法 URL：${redactUrl(baseUrl)}`);
     console.error('示例：--base-url https://relay.example.com/v1（通常以 /v1 结尾）');
     return 2;
   }
@@ -150,6 +174,73 @@ export async function runGuard(args: string[]): Promise<number> {
       ? strictInt(values['fingerprint-minutes'], 0, 10080, 'fingerprint-minutes', '60')
       : 0;
   if (fingerprintMinutes === null) return 2;
+
+  const statFingerprintMinutes =
+    values['stat-fingerprint-minutes'] !== undefined
+      ? strictInt(values['stat-fingerprint-minutes'], 0, 10080, 'stat-fingerprint-minutes', '60')
+      : 0;
+  if (statFingerprintMinutes === null) return 2;
+  const statFingerprintSamples =
+    values['stat-fingerprint-samples'] !== undefined
+      ? strictInt(values['stat-fingerprint-samples'], 20, 400, 'stat-fingerprint-samples', '64')
+      : 64;
+  if (statFingerprintSamples === null) return 2;
+
+  const referenceBaseUrlRaw = values['reference-base-url'];
+  const referenceModelRaw = values['reference-model'];
+  const referenceBaseUrl = (referenceBaseUrlRaw ?? '').trim();
+  const referenceModel = (referenceModelRaw ?? '').trim();
+  const referenceApiKey = (process.env['MODEL_XRAY_REFERENCE_KEY'] ?? '').trim();
+  if (statFingerprintMinutes === 0) {
+    const provided = [
+      values['stat-fingerprint-samples'] !== undefined ? '--stat-fingerprint-samples' : null,
+      referenceBaseUrlRaw !== undefined ? '--reference-base-url' : null,
+      referenceModelRaw !== undefined ? '--reference-model' : null,
+    ].filter((flag): flag is string => flag !== null);
+    if (provided.length > 0) {
+      console.error(`参数 ${provided.join(' / ')} 仅在开启 --stat-fingerprint-minutes>0 时可用（这些参数只作用于专业统计指纹审计）。`);
+      console.error('示例：model-xray guard --base-url https://relay.example.com/v1 --stat-fingerprint-minutes 60 --stat-fingerprint-samples 64 --reference-base-url https://api.openai.com/v1（并先设置 MODEL_XRAY_REFERENCE_KEY）');
+      return 2;
+    }
+  } else {
+    if (referenceBaseUrl === '') {
+      console.error('缺少 --reference-base-url：开启 --stat-fingerprint-minutes>0 必须提供同模型参考端点（专业统计指纹需要参考分布）。');
+      console.error('示例：model-xray guard --base-url https://relay.example.com/v1 --stat-fingerprint-minutes 60 --reference-base-url https://api.openai.com/v1');
+      return 2;
+    }
+    try {
+      const parsedReference = new URL(referenceBaseUrl);
+      if (parsedReference.protocol !== 'http:' && parsedReference.protocol !== 'https:') {
+        console.error(`--reference-base-url 协议必须是 http/https。收到：${redactUrl(referenceBaseUrl)}`);
+        console.error('示例：--reference-base-url https://api.openai.com/v1');
+        return 2;
+      }
+      if (parsedReference.search !== '' || parsedReference.hash !== '' || referenceBaseUrl.includes('?') || referenceBaseUrl.includes('#')) {
+        console.error(`--reference-base-url 不得携带 query 或 fragment（凭证请走环境变量 MODEL_XRAY_REFERENCE_KEY）。收到：${redactUrl(referenceBaseUrl)}`);
+        console.error('示例：--reference-base-url https://api.openai.com/v1');
+        return 2;
+      }
+      if (parsedReference.username !== '' || parsedReference.password !== '' || hasUserinfoAuthority(referenceBaseUrl)) {
+        console.error(`--reference-base-url 不得携带 userinfo（用户名/密码 @host）（凭证请走环境变量 MODEL_XRAY_REFERENCE_KEY）。收到：${redactUrl(referenceBaseUrl)}`);
+        console.error('示例：--reference-base-url https://api.openai.com/v1');
+        return 2;
+      }
+    } catch {
+      console.error(`--reference-base-url 不是合法 URL：${redactUrl(referenceBaseUrl)}`);
+      console.error('示例：--reference-base-url https://api.openai.com/v1');
+      return 2;
+    }
+    if (referenceModelRaw !== undefined && referenceModel === '') {
+      console.error('--reference-model 不能为空白字符串（缺省时请省略该参数，将自动使用被观测模型）。收到：' + JSON.stringify(referenceModelRaw));
+      console.error('示例：--reference-model gpt-4o');
+      return 2;
+    }
+    if (referenceApiKey.length === 0) {
+      console.error('缺少参考端点 API key：统计指纹参考端点仅从环境变量 MODEL_XRAY_REFERENCE_KEY 读取（不提供 --reference-api-key 旗标，避免 key 进入命令行历史）。');
+      console.error("示例（PowerShell）：$env:MODEL_XRAY_REFERENCE_KEY = 'sk-ref-xxx'    示例（bash）：export MODEL_XRAY_REFERENCE_KEY=sk-ref-xxx");
+      return 2;
+    }
+  }
 
   // key 仅读环境变量；任何错误输出都不得回显环境变量值
   const key = process.env['MODEL_XRAY_KEY'] ?? '';
@@ -209,19 +300,81 @@ export async function runGuard(args: string[]): Promise<number> {
           onSettled: (entry) => scoreboard.setCost({ ratio: entry.ratio, verdict: entry.verdict }),
         })
       : null;
+  const onFingerprintSummary = (line: string): void => console.log(line);
+  const onFingerprintAlert = (level: 'warn' | 'error', message: string): void => {
+    console.error(`[guard] ${level === 'error' ? '指纹错误' : '指纹告警'}：${message}`);
+  };
+  const externalProbe =
+    reconciler === null
+      ? undefined
+      : {
+          begin: () => reconciler.beginExternalProbe(),
+          end: () => reconciler.endExternalProbe(),
+        };
   const fingerprint =
     fingerprintMinutes > 0
-      ? new FingerprintMonitor({ baseUrl, apiKey: key, intervalMs: fingerprintMinutes * 60000, journal })
+      ? new FingerprintMonitor({
+          baseUrl,
+          apiKey: key,
+          intervalMs: fingerprintMinutes * 60000,
+          journal,
+          onSummary: onFingerprintSummary,
+          onAlert: onFingerprintAlert,
+          externalProbe,
+        })
       : null;
+  const statFingerprint =
+    statFingerprintMinutes > 0
+      ? new StatFingerprintMonitor({
+          baseUrl,
+          apiKey: key,
+          referenceBaseUrl,
+          referenceApiKey,
+          referenceModel: referenceModel === '' ? undefined : referenceModel,
+          intervalMs: statFingerprintMinutes * 60000,
+          samples: statFingerprintSamples,
+          journal,
+          onSummary: onFingerprintSummary,
+          onAlert: onFingerprintAlert,
+          externalProbe,
+        })
+      : null;
+  const fingerprintObservers: FingerprintObserver[] = [];
+  if (fingerprint !== null) fingerprintObservers.push(fingerprint);
+  if (statFingerprint !== null) fingerprintObservers.push(statFingerprint);
+  const fingerprintObserver: FingerprintObserver | null =
+    fingerprintObservers.length === 0
+      ? null
+      : {
+          noteModel(model: string): void {
+            for (const observer of fingerprintObservers) {
+              try {
+                observer.noteModel(model);
+              } catch (error) {
+                console.error(
+                  `[guard] 指纹模型观测登记失败（不影响转发）：${error instanceof Error ? error.message : String(error)}`,
+                );
+              }
+            }
+          },
+        };
 
-  const guard = createGuardServer({ upBaseUrl: baseUrl, key, journal, prices, reconciler, fingerprint, scoreboard });
+  const guard = createGuardServer({
+    upBaseUrl: baseUrl,
+    key,
+    journal,
+    prices,
+    reconciler,
+    fingerprint: fingerprintObserver,
+    scoreboard,
+  });
   let actualPort: number;
   try {
     actualPort = await guard.listen(port);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'EADDRINUSE') {
       const suggestion = port === 65535 ? 8621 : port + 1;
-      console.error(`端口 ${port} 被占用，换一个端口：model-xray guard --base-url ${baseUrl} --port ${suggestion}`);
+      console.error(`端口 ${port} 被占用，换一个端口：model-xray guard --base-url ${redactUrl(baseUrl)} --port ${suggestion}`);
       return 1;
     }
     console.error(`guard 启动失败：${error instanceof Error ? error.message : String(error)}`);
@@ -232,46 +385,83 @@ export async function runGuard(args: string[]): Promise<number> {
   if (reconciler !== null) await reconciler.initialize();
   reconciler?.start();
   fingerprint?.start();
+  statFingerprint?.start();
 
-  printBanner({ port: actualPort, baseUrl, out, prices, reconcileMinutes: reconciler !== null ? reconcileMinutes : 0, fingerprintActive: fingerprint !== null, fingerprintMinutes });
+  printBanner({
+    port: actualPort,
+    baseUrl,
+    out,
+    prices,
+    reconcileMinutes: reconciler !== null ? reconcileMinutes : 0,
+    fingerprintActive: fingerprint !== null,
+    fingerprintMinutes,
+    statFingerprintActive: statFingerprint !== null,
+    statFingerprintMinutes,
+    statFingerprintSamples,
+    referenceBaseUrl: statFingerprint !== null ? redactUrl(referenceBaseUrl) : null,
+  });
 
-  await new Promise<void>((resolve) => {
+  const exitCode = await new Promise<number>((resolve) => {
     let initiated = false;
+    const cleanupListeners = (): void => {
+      process.off('SIGINT', onSigint);
+      process.off('SIGTERM', onSigterm);
+      process.stdin.off('end', onStdinEnd);
+      // 只 pause 不 destroy：实测已 pause 的管道 stdin 不会挂住事件循环，且允许测试/嵌入方在同一进程再次调用 runGuard
+      process.stdin.pause();
+    };
     const shutdown = (trigger: string): void => {
       if (initiated) return;
       initiated = true;
+      // 立即摘除另一路信号监听：清理若超时，用户再次 Ctrl+C/SIGTERM 可按默认行为强制终止，不被残留监听器吞掉
+      process.off('SIGINT', onSigint);
+      process.off('SIGTERM', onSigterm);
       void (async () => {
-        try {
-          await fingerprint?.stop();
-          if (reconciler !== null) {
-            reconciler.stop();
-            await reconciler.tick(true);
-          }
-          await guard.close();
-          // 退出终卡：无论计数必输出一次（空窗为全 N/A 卡）；必须在 journal.flush 前写入
+        let failed = false;
+        const runStep = async (label: string, action: () => void | Promise<void>): Promise<void> => {
           try {
-            scoreboard.final();
+            await action();
           } catch (error) {
-            console.error(`[guard] 评分卡终卡输出失败：${error instanceof Error ? error.message : String(error)}`);
+            failed = true;
+            console.error(`guard 退出清理失败（${label}）：${error instanceof Error ? error.message : String(error)}`);
           }
-          await journal.flush();
-          console.error(`guard 已停止（${trigger}），审计日志已落盘。`);
-        } catch (error) {
-          console.error(`guard 退出清理失败：${error instanceof Error ? error.message : String(error)}`);
-          process.exitCode = 1;
+        };
+        try {
+          // 各步骤逐项隔离：任一步骤抛错都不得跳过 guard.close、退出终卡或 journal.flush
+          // 先同步清掉对账定时器，避免等待探针停止（可达数十秒）期间又触发新的周期对账窗口
+          if (reconciler !== null) await runStep('对账定时器停止', () => reconciler.stop());
+          if (fingerprint !== null) await runStep('身份族复核停止', () => fingerprint.stop());
+          if (statFingerprint !== null) await runStep('统计指纹审计停止', () => statFingerprint.stop());
+          // 必须先关闭本地监听并等在途响应全部收尾（guard.close 等待 activeResponses 全部 finalize），
+          // 再做末次对账结算：否则在途请求的 usage/成本会落进已 roll 出的新窗口、永不结算（末次余额读数也早于在途完成）。
+          await runStep('关闭本地监听', () => guard.close());
+          if (reconciler !== null) await runStep('末次对账窗口结算', () => reconciler.tick(true));
+          // 退出终卡：无论计数必输出一次（空窗为全 N/A 卡）；必须在 journal.flush 前写入
+          await runStep('评分卡终卡输出', () => scoreboard.final());
+          await runStep('审计日志落盘', () => journal.flush());
+          if (failed) {
+            console.error(`guard 已停止（${trigger}），但部分退出清理步骤失败（见上方错误），进程退出码置 1。`);
+          } else {
+            console.error(`guard 已停止（${trigger}），审计日志已落盘。`);
+          }
+        } finally {
+          cleanupListeners();
+          resolve(failed ? 1 : 0);
         }
-        resolve();
       })();
     };
-    process.once('SIGINT', () => shutdown('SIGINT'));
-    process.once('SIGTERM', () => shutdown('SIGTERM'));
+    const onSigint = (): void => shutdown('SIGINT');
+    const onSigterm = (): void => shutdown('SIGTERM');
+    const onStdinEnd = (): void =>
+      shutdown('stdin 已关闭——管道/测试用法触发；如需服务化常驻，请用能保持 stdin 打开的方式托管');
+    process.once('SIGINT', onSigint);
+    process.once('SIGTERM', onSigterm);
     // stdin EOF 触发优雅退出：管道/测试用法（TTY 交互用法走 Ctrl+C 的 SIGINT）
     process.stdin.resume();
-    process.stdin.once('end', () =>
-      shutdown('stdin 已关闭——管道/测试用法触发；如需服务化常驻，请用能保持 stdin 打开的方式托管'),
-    );
+    process.stdin.once('end', onStdinEnd);
   });
-  return typeof process.exitCode === 'number' ? process.exitCode : 0;
+  if (exitCode !== 0) process.exitCode = exitCode;
+  return exitCode;
 }
 
 function printBanner(info: {
@@ -282,6 +472,10 @@ function printBanner(info: {
   reconcileMinutes: number;
   fingerprintActive: boolean;
   fingerprintMinutes: number;
+  statFingerprintActive: boolean;
+  statFingerprintMinutes: number;
+  statFingerprintSamples: number;
+  referenceBaseUrl: string | null;
 }): void {
   const day = new Date();
   const stamp = `${String(day.getFullYear()).padStart(4, '0')}${String(day.getMonth() + 1).padStart(2, '0')}${String(day.getDate()).padStart(2, '0')}`;
@@ -293,11 +487,14 @@ function printBanner(info: {
         : '关闭（--reconcile-minutes 0）';
   console.log('model-xray guard 已启动');
   console.log(`  监听        http://127.0.0.1:${info.port}（仅本机回环）`);
-  console.log(`  转发上游    ${info.baseUrl}`);
+  console.log(`  转发上游    ${redactUrl(info.baseUrl)}`);
   console.log(`  审计日志    ${info.out}/guard-${stamp}.jsonl（JSONL，仅元数据，无对话内容与密钥）`);
   console.log(`  金额对账    ${reconcileText}`);
   console.log(
-    `  指纹复核    ${info.fingerprintActive ? `开启（周期 ${info.fingerprintMinutes} 分钟；注意探针真实计费）` : '关闭（--fingerprint-minutes 0）'}`,
+    `  身份族复核  ${info.fingerprintActive ? `开启（周期 ${info.fingerprintMinutes} 分钟；仅基于模型自述的家族集合，非统计分布指纹；探针真实计费）` : '关闭（--fingerprint-minutes 0）'}`,
+  );
+  console.log(
+    `  统计指纹审计 ${info.statFingerprintActive ? `开启（周期 ${info.statFingerprintMinutes} 分钟；每侧 ${info.statFingerprintSamples} 样本 → 每周期逻辑 ≤${2 * info.statFingerprintSamples + 12} 次、物理 ≤${4 * info.statFingerprintSamples + 24} 次真实请求（含 400 去 temperature 重发上界，提前停止更少）；参考端点 ${info.referenceBaseUrl}；结果仅写 journal 与 stderr/摘要，不进评分卡、不自动处置）` : '关闭（--stat-fingerprint-minutes 0）'}`,
   );
   console.log('  评分卡      每 20 个已转发请求输出一次 + 退出终卡（窗口 100；观测项不计总评；小样本单请求可能拉红总评，属正常抖动）');
   console.log('客户端配置指引：');

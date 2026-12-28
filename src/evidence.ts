@@ -44,6 +44,31 @@ export interface EvidenceInput {
 const PREVIEW_CHARS = 800;
 const TAIL_PREVIEW_CHARS = 400;
 const RAW_LIMIT = 8192;
+/** logprobs 结构化载荷的序列化上限：正常 2 token × top5 只有几百字节，超限说明上游给了畸形大载荷。 */
+const LOGPROBS_JSON_LIMIT = 8192;
+
+/**
+ * 约束 logprobs 证据体积：正常载荷原样保留；超限或无法序列化（循环引用等）时退化为带预览的占位对象，
+ * 避免畸形上游把单条证据撑到 MB 级（报告四件套与内存都会被放大）。
+ */
+function boundLogprobs(value: unknown): unknown {
+  if (value === null || value === undefined) return null;
+  let serialized: string;
+  try {
+    serialized = JSON.stringify(value) ?? '';
+  } catch {
+    return { __truncated: true, reason: 'unserializable' };
+  }
+  if (serialized.length <= LOGPROBS_JSON_LIMIT) return value;
+  return { __truncated: true, jsonPreview: `${serialized.slice(0, LOGPROBS_JSON_LIMIT)}…` };
+}
+
+/** 按 code point 计数（不物化数组）：raw 可达 MB 级，Array.from 会额外分配等量内存。 */
+function codePointLength(text: string): number {
+  let count = 0;
+  for (const _char of text) count += 1;
+  return count;
+}
 
 export function recordCall(recorder: EvidenceRecorder, input: EvidenceInput): EvidenceRecord {
   const { request, result } = input;
@@ -71,9 +96,10 @@ export function recordCall(recorder: EvidenceRecorder, input: EvidenceInput): Ev
       responseId: result.responseId ?? null,
       systemFingerprint: result.systemFingerprint ?? null,
       responseHeaders: result.responseHeaders ?? {},
-      logprobs: result.logprobs ?? null,
+      logprobs: boundLogprobs(result.logprobs ?? null),
       textPreview: truncate(result.text, PREVIEW_CHARS),
       textChars: result.text.length,
+      reasoningChars: result.reasoning === null ? 0 : result.reasoning.length,
       usage: result.usage,
       usageRejected: result.usageRejected,
       attempts: result.attempts,
@@ -82,7 +108,7 @@ export function recordCall(recorder: EvidenceRecorder, input: EvidenceInput): Ev
       finishReason: result.finishReason,
       error: result.error,
       raw: truncate(result.raw, RAW_LIMIT),
-      rawChars: Array.from(result.raw).length,
+      rawChars: codePointLength(result.raw),
     },
     ttftMs: result.ttftMs,
     durationMs: result.durationMs,

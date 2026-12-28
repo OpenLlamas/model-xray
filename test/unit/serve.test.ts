@@ -39,6 +39,11 @@ const serveModule = (await import(SERVE_URL)) as {
     jobTimeoutMs?: number;
   }): Promise<ConsoleServer>;
   redactUrl(raw: string): string;
+  canonicalModelName(model: string): string;
+  parseReportPaths(
+    lines: string[],
+    dryRun: boolean,
+  ): { markdownPath: string | null; htmlPath: string | null; jsonPath: string | null; baselinePath: string | null } | null;
 };
 
 interface HttpResponse {
@@ -81,6 +86,25 @@ function postJson(port: number, path: string, body: unknown, token?: string): Pr
   const headers: Record<string, string> = { 'content-type': 'application/json' };
   if (token !== undefined) headers['x-model-xray-token'] = token;
   return request(port, path, { method: 'POST', headers, body: JSON.stringify(body) });
+}
+async function waitTestJob(
+  server: ConsoleServer,
+  id: string,
+  timeoutMs = 15000,
+): Promise<{ status: string; exitCode: number | null }> {
+  const deadline = Date.now() + timeoutMs;
+  let status = '';
+  while (Date.now() < deadline) {
+    const logRes = await request(server.port, `/api/jobs/${id}/log?after=0`);
+    assert.equal(logRes.status, 200);
+    status = (JSON.parse(logRes.body) as { status: string }).status;
+    if (status !== 'running') break;
+    await delay(200);
+  }
+  const detailRes = await request(server.port, `/api/jobs/${id}`);
+  assert.equal(detailRes.status, 200);
+  const detail = JSON.parse(detailRes.body) as { status: string; exitCode: number | null };
+  return { status, exitCode: detail.exitCode };
 }
 // 当前测试实例：afterEach 统一关闭（port 0 随机端口，各测试互不冲突）
 let current: ConsoleServer | null = null;
@@ -203,6 +227,68 @@ test('serve：POST /api/test 非法 base-url（带正确 token）→ 400 含中�
   assert.match(String(data.error ?? ''), /示例/);
   assert.match(String(data.error ?? ''), /https:\/\//);
 });
+test('serve：POST /api/test baseUrl 带 query/fragment → 400，且回显不得泄露 query 里的 key', async () => {
+  const server = await startServer();
+  const secret = 'sk-abcdef123456';
+  for (const baseUrl of [
+    `https://relay.example.com/v1?key=${secret}`,
+    `https://user:pass@relay.example.com/v1?key=${secret}`,
+    'https://relay.example.com/v1#frag',
+  ]) {
+    const res = await postJson(server.port, '/api/test', { baseUrl, model: 'gpt-4o' }, server.token);
+    assert.equal(res.status, 400, `${baseUrl} → ${res.body}`);
+    const error = String((JSON.parse(res.body) as Record<string, unknown>).error ?? '');
+    assert.match(error, /query 或 fragment/);
+    assert.ok(!error.includes(secret), error);
+    assert.ok(!error.includes('user:pass'), error);
+  }
+});
+test('serve：POST /api/test referenceBaseUrl 带 query/fragment → 400（与 CLI/guard 同口径）', async () => {
+  const server = await startServer();
+  const secret = 'sk-abcdef123456';
+  const res = await postJson(
+    server.port,
+    '/api/test',
+    {
+      dryRun: true,
+      baseUrl: 'http://127.0.0.1:9/v1',
+      model: 'gpt-4o',
+      referenceBaseUrl: `https://api.openai.com/v1?key=${secret}`,
+      referenceModel: 'gpt-4o',
+    },
+    server.token,
+  );
+  assert.equal(res.status, 400, res.body);
+  const error = String((JSON.parse(res.body) as Record<string, unknown>).error ?? '');
+  assert.match(error, /query 或 fragment/);
+  assert.ok(!error.includes(secret), error);
+});
+test('serve：POST /api/test baseUrl/referenceBaseUrl 带 userinfo 或空 query/fragment → 400，回显不得泄露凭据', async () => {
+  const server = await startServer();
+  for (const [field, value, pattern] of [
+    ['baseUrl', 'https://user:pass@relay.example.com/v1', /userinfo/],
+    ['baseUrl', 'https://@relay.example.com/v1', /userinfo/],
+    ['baseUrl', 'https://:@relay.example.com/v1', /userinfo/],
+    ['baseUrl', 'https://relay.example.com/v1?', /query 或 fragment/],
+    ['baseUrl', 'https://relay.example.com/v1#', /query 或 fragment/],
+    ['referenceBaseUrl', 'https://user:pass@api.openai.com/v1', /userinfo/],
+    ['referenceBaseUrl', 'https://@api.openai.com/v1', /userinfo/],
+    ['referenceBaseUrl', 'https://api.openai.com/v1?', /query 或 fragment/],
+  ] as const) {
+    const payload: Record<string, unknown> = {
+      dryRun: true,
+      baseUrl: 'http://127.0.0.1:9/v1',
+      model: 'gpt-4o',
+    };
+    if (field === 'referenceBaseUrl') payload['referenceModel'] = 'gpt-4o';
+    payload[field] = value;
+    const res = await postJson(server.port, '/api/test', payload, server.token);
+    assert.equal(res.status, 400, `${field}=${value} → ${res.body}`);
+    const error = String((JSON.parse(res.body) as Record<string, unknown>).error ?? '');
+    assert.match(error, pattern);
+    assert.ok(!error.includes('user:pass'), error);
+  }
+});
 test('serve：dry-run 测试任务真实 spawn CLI 跑完 → done / exitCode 0', { timeout: 20000 }, async () => {
   const server = await startServer();
   const res = await postJson(
@@ -238,6 +324,70 @@ test('serve：dry-run 测试任务真实 spawn CLI 跑完 → done / exitCode 0'
   assert.equal(detail.status, 'done');
   assert.equal(detail.exitCode, 0);
   assert.equal(detail.reportPaths, null, 'dry-run 不产出报告，reportPaths 应为 null');
+});
+test('serve：WebUI 表单留空 qualitySamples（发送空串）→ 不报 400，dry-run exitCode 0', { timeout: 20000 }, async () => {
+  const server = await startServer();
+  const res = await postJson(
+    server.port,
+    '/api/test',
+    { dryRun: true, baseUrl: 'http://127.0.0.1:9/v1', model: 'gpt-4o', qualitySamples: '' },
+    server.token,
+  );
+  assert.equal(res.status, 200, `空串 qualitySamples 应按未指定处理：${res.body}`);
+  const { id } = JSON.parse(res.body) as { id: string };
+  const job = await waitTestJob(server, id);
+  assert.equal(job.status, 'done');
+  assert.equal(job.exitCode, 0);
+});
+test('serve：POST /api/test 参考端点 + 专业统计指纹 dry-run → 透传并 exitCode 0', { timeout: 25000 }, async () => {
+  const server = await startServer();
+  const res = await postJson(
+    server.port,
+    '/api/test',
+    {
+      dryRun: true,
+      baseUrl: 'http://127.0.0.1:9/v1',
+      model: 'gpt-4o',
+      referenceBaseUrl: 'https://api.openai.com/v1',
+      referenceModel: 'gpt-4o',
+      fingerprint: true,
+      fingerprintSamples: '20',
+      qualitySamples: '',
+    },
+    server.token,
+  );
+  assert.equal(res.status, 200, `参考端点+指纹参数应通过：${res.body}`);
+  const { id } = JSON.parse(res.body) as { id: string };
+  const job = await waitTestJob(server, id);
+  assert.equal(job.status, 'done');
+  assert.equal(job.exitCode, 0);
+});
+test('serve：POST /api/test 参考端点/指纹参数不成组或越界 → 400 含示例', async () => {
+  const server = await startServer();
+  for (const body of [
+    { referenceBaseUrl: 'not-a-url' },
+    { referenceBaseUrl: 'ftp://api.openai.com/v1' },
+    { referenceModel: 'gpt-4o' },
+    { fingerprint: true },
+    { fingerprintSamples: '64' },
+    { referenceBaseUrl: 'https://api.openai.com/v1', fingerprintSamples: '64' },
+    { referenceBaseUrl: 'https://api.openai.com/v1', fingerprint: true, fingerprintSamples: '10' },
+    { referenceBaseUrl: 'https://api.openai.com/v1', fingerprint: true, fingerprintSamples: '401' },
+    { referenceBaseUrl: 'https://api.openai.com/v1', referenceModel: 'gpt-4o-2024-08-06', fingerprint: true },
+    { referenceBaseUrl: 'https://api.openai.com/v1', referenceModel: 'gpt-4o-mini', fingerprint: true },
+    { model: '---', referenceBaseUrl: 'https://api.openai.com/v1', fingerprint: true },
+    { model: '___', referenceBaseUrl: 'https://api.openai.com/v1', referenceModel: '---', fingerprint: true },
+  ]) {
+    const res = await postJson(
+      server.port,
+      '/api/test',
+      { dryRun: true, baseUrl: 'http://127.0.0.1:9/v1', model: 'gpt-4o', ...body },
+      server.token,
+    );
+    assert.equal(res.status, 400, `${JSON.stringify(body)} 应 400：${res.body}`);
+    const data = JSON.parse(res.body) as Record<string, unknown>;
+    assert.match(String(data.error ?? ''), /示例/, String(data.error));
+  }
 });
 test('serve：POST /api/test 半组阶梯价 → 400 成组提示（不发起任务）', async () => {
   const server = await startServer();
@@ -923,11 +1073,60 @@ test('serve：scripts/serve.mjs 的 redactUrl 与 src/redact.ts 逐例等价（�
     'https://relay.example.com',
     'https://relay.example.com/sk-abcdef123456/v1',
     'not-a-url?key=sk-secret',
+    ' https://user:pass@bad host/sk-abcdef123456?key=sk-secret123456',
     'file:///C:/secrets/key.txt',
     'mailto:ops@relay.example.com?subject=sk-secret',
     'ftp://user:pass@files.example.com/x?y=1',
   ]) {
     assert.equal(serveModule.redactUrl(raw), srcRedact.redactUrl(raw), `两处 redactUrl 口径不一致：${raw}`);
+  }
+});
+
+test('canonicalModel：src、web/app.js、scripts/serve.mjs 三方共享样例结果完全一致（防手抄漂移）', async () => {
+  const { canonicalModel } = (await import(
+    pathToFileURL(join(REPO_ROOT, 'dist', 'src', 'probes', 'logprob.js')).href
+  )) as { canonicalModel(model: string): string };
+  const webApp = (await import(
+    pathToFileURL(join(REPO_ROOT, 'web', 'app.js')).href
+  )) as import('../../web/app.js').WebApp;
+
+  const samples = [
+    'gpt-4o',
+    'OpenAI/GPT-4O',
+    '  gpt_4o  ',
+    'gpt.4o',
+    'openai/gpt-4o',
+    'gpt--4o',
+    '-gpt-4o-',
+    'gpt-4o-2024-08-06',
+    'GPT-4o-mini',
+    'openai/gpt-4o-mini',
+    'anthropic/claude-3.5-sonnet',
+    'Claude_3_5_Sonnet',
+    'deepseek/DeepSeek-V3.1',
+    'accounts/fireworks/models/llama-v3p1-70b',
+    'glm-4.5-air',
+    'glm_4_5_air',
+    'qwen/qwen2.5-72b-instruct',
+    '',
+    '   ',
+    '///',
+  ];
+  for (const raw of samples) {
+    const expected = canonicalModel(raw);
+    assert.equal(serveModule.canonicalModelName(raw), expected, `serve.mjs canonicalModelName 漂移：${JSON.stringify(raw)}`);
+    assert.equal(webApp.canonicalModelName(raw), expected, `web/app.js canonicalModelName 漂移：${JSON.stringify(raw)}`);
+  }
+  // 钉死关键语义（防止三处被同步改成同样错误）：前缀/大小写/分隔符归一，日期钉版与变体严格区分。
+  assert.equal(canonicalModel('OpenAI/GPT_4o'), 'gpt-4o');
+  for (const other of ['gpt-4o-2024-08-06', 'gpt-4o-mini']) {
+    for (const eq of [
+      (a: string, b: string) => canonicalModel(a) === canonicalModel(b),
+      (a: string, b: string) => serveModule.canonicalModelName(a) === serveModule.canonicalModelName(b),
+      (a: string, b: string) => webApp.canonicalModelName(a) === webApp.canonicalModelName(b),
+    ]) {
+      assert.equal(eq('gpt-4o', other), false, `gpt-4o 与 ${other} 不得判为同一模型`);
+    }
   }
 });
 
@@ -960,4 +1159,78 @@ test('serve：baseline 指向仓库外的符号链接 → 400（词法在仓内�
     rmSync(dir, { recursive: true, force: true });
     rmSync(outside, { force: true });
   }
+});
+
+test('serve：非法 /api/test 带 key 被 400 拒绝后不得污染会话 key', async () => {
+  const server = await startServer();
+  const before = JSON.parse((await request(server.port, '/api/status')).body) as { keyConfigured: boolean; keySource: string | null };
+  const res = await postJson(
+    server.port,
+    '/api/test',
+    {
+      dryRun: true,
+      baseUrl: 'http://127.0.0.1:9/v1',
+      model: 'gpt-4o',
+      key: 'sk-invalid-request-key',
+      fingerprintSamples: 32,
+    },
+    server.token,
+  );
+  assert.equal(res.status, 400, `缺 fingerprint 的 fingerprintSamples 应 400：${res.body}`);
+  const after = JSON.parse((await request(server.port, '/api/status')).body) as { keyConfigured: boolean; keySource: string | null };
+  assert.equal(after.keySource, before.keySource, '被拒绝的请求不得写入 sessionKey');
+  assert.equal(after.keyConfigured, before.keyConfigured);
+});
+
+test('serve：报告文件端点拒绝经目录符号链接指向仓库外的文件 → 404 且不泄露内容', async () => {
+  const dir = join(REPO_ROOT, 'reports', 'tmp-serve-report-link');
+  const outsideDir = join(tmpdir(), `model-xray-report-outside-${process.pid}-${Date.now()}`);
+  mkdirSync(outsideDir, { recursive: true });
+  writeFileSync(join(outsideDir, 'report-secret.json'), '{"secret":"OUTSIDE_MARKER"}', 'utf8');
+  mkdirSync(dir, { recursive: true });
+  const link = join(dir, 'escape');
+  try {
+    symlinkSync(outsideDir, link, process.platform === 'win32' ? 'junction' : 'dir');
+  } catch (error) {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
+    console.log(`# skip 目录符号链接用例（当前环境无创建权限：${error instanceof Error ? error.message : String(error)}）`);
+    return;
+  }
+  const server = await startServer();
+  try {
+    const escaped = join(link, 'report-secret.json');
+    const res = await request(server.port, `/api/reports/file?name=${encodeURIComponent(escaped)}`);
+    assert.equal(res.status, 404, `指向仓外的目录链接应 404，实际 ${String(res.status)}：${res.body}`);
+    assert.ok(!res.body.includes('OUTSIDE_MARKER'), '不得泄露仓库外文件内容');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test('serve：parseReportPaths 只认「报告已写入：」之后的缩进绝对路径行（含空格路径可识别，日志行与相对路径不误认）', () => {
+  const parse = serveModule.parseReportPaths;
+  assert.equal(parse(['报告已写入：'], true), null, 'dry-run 不得产出报告路径');
+
+  const noise = ['已保存 docs/readme.md', '加载 config.json', '生成 page.html'];
+  assert.equal(parse(noise, false), null, '标记之前的 .md/.json/.html 日志行不得被当成报告路径');
+
+  const dir = 'C:/Users/John Doe/reports';
+  const lines = [
+    '总分 92',
+    '报告已写入：',
+    `  ${dir}/report-gpt-4o-2026-01-01_00-00-00.md`,
+    `  ${dir}/report-gpt-4o-2026-01-01_00-00-00.html`,
+    `  ${dir}/report-gpt-4o-2026-01-01_00-00-00.json`,
+    `  ${dir}/baseline-gpt-4o-2026-01-01_00-00-00.json`,
+  ];
+  const paths = parse(lines, false);
+  assert.ok(paths !== null, '标记后的缩进绝对路径行必须被识别');
+  assert.equal(paths.markdownPath, `${dir}/report-gpt-4o-2026-01-01_00-00-00.md`);
+  assert.equal(paths.htmlPath, `${dir}/report-gpt-4o-2026-01-01_00-00-00.html`);
+  assert.equal(paths.jsonPath, `${dir}/report-gpt-4o-2026-01-01_00-00-00.json`);
+  assert.equal(paths.baselinePath, `${dir}/baseline-gpt-4o-2026-01-01_00-00-00.json`);
+
+  assert.equal(parse(['报告已写入：', '  reports/report.md'], false), null, '相对路径片段不得被当成报告路径');
 });

@@ -121,6 +121,61 @@ export function exactMcNemarP(discordant: number, referenceBetter: number): numb
   return Math.min(1, p);
 }
 
+/**
+ * Fisher 精确检验（单侧下尾）：在「本次与基线同准确率」的零假设下，
+ * 观察到的本次正确数不多于实际值的概率（超几何分布）。
+ * 用于基线漂移判定：只有降幅与显著性同时达标才扣分，避免小样本随机波动误伤。
+ * 非法入参返回 1（不显著，fail-closed）。
+ */
+export function fisherExactLowerTail(
+  baselineCorrect: number,
+  baselineTotal: number,
+  currentCorrect: number,
+  currentTotal: number,
+): number {
+  if (
+    !Number.isInteger(baselineCorrect) ||
+    !Number.isInteger(baselineTotal) ||
+    !Number.isInteger(currentCorrect) ||
+    !Number.isInteger(currentTotal) ||
+    baselineTotal <= 0 ||
+    currentTotal <= 0 ||
+    baselineCorrect < 0 ||
+    currentCorrect < 0 ||
+    baselineCorrect > baselineTotal ||
+    currentCorrect > currentTotal
+  ) {
+    return 1;
+  }
+
+  const totalCorrect = baselineCorrect + currentCorrect;
+  const totalIncorrect = baselineTotal + currentTotal - totalCorrect;
+  const total = baselineTotal + currentTotal;
+  // 畸形基线可能携带超大计数；精确检验的阶乘表是 O(total) 内存，必须 fail-closed 防止 OOM。
+  // 真实质量题集最多 5 轮 × 12 主问题 = 60，1e6 只作防御性上限。
+  if (total > 1_000_000) return 1;
+  const kMin = Math.max(0, currentTotal - totalIncorrect);
+  const kMax = Math.min(currentCorrect, totalCorrect);
+  if (kMin > kMax) return 1;
+
+  const logFacts = new Float64Array(total + 1);
+  for (let i = 2; i <= total; i += 1) logFacts[i] = (logFacts[i - 1] as number) + Math.log(i);
+  const logChoose = (n: number, k: number): number => {
+    if (k < 0 || k > n) return Number.NEGATIVE_INFINITY;
+    return (logFacts[n] as number) - (logFacts[k] as number) - (logFacts[n - k] as number);
+  };
+
+  let p = 0;
+  for (let k = kMin; k <= kMax; k += 1) {
+    p += Math.exp(
+      logChoose(totalCorrect, k) +
+        logChoose(totalIncorrect, currentTotal - k) -
+        logChoose(total, currentTotal),
+    );
+  }
+  return Math.min(1, Math.max(0, p));
+}
+
 export function clampScore(value: number): number {
   if (!Number.isFinite(value)) return 0;
   return Math.max(0, Math.min(100, Math.round(value)));

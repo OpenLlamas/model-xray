@@ -9,36 +9,74 @@ export interface Question {
   answer: number;
   exclusive: number[] | null;
   control: boolean;
+  /** 分项类目：仅用于 category_<name> 诊断指标，不改变总分。控制题固定为 control。 */
+  category?: string;
+}
+
+/** 统计 needle 在 text 中的出现次数（允许重叠）。 */
+function countOverlapping(text: string, needle: string): number {
+  let count = 0;
+  for (let i = 0; i + needle.length <= text.length; i += 1) {
+    if (text.startsWith(needle, i)) count += 1;
+  }
+  return count;
+}
+
+/** 快速幂取模（题面参数均在安全整数范围内）。 */
+function modPow(base: number, exponent: number, modulus: number): number {
+  let result = 1 % modulus;
+  let b = base % modulus;
+  let e = exponent;
+  while (e > 0) {
+    if (e % 2 === 1) result = (result * b) % modulus;
+    b = (b * b) % modulus;
+    e = Math.floor(e / 2);
+  }
+  return result;
 }
 
 export function generateQuestions(rng: Rng): Question[] {
   const questions: Question[] = [];
 
-  const mulAdd = { a: rng.int(23, 97), b: rng.int(13, 79), c: rng.int(5, 45) };
+  // 多步精确算术：4 位数乘法，单步心算/近似无法蒙对，替代旧的 3 位数乘法叠加。
+  const big = { a: rng.int(1000, 10000), b: rng.int(1000, 10000) };
   questions.push({
-    id: 'mul-add',
-    prompt: `计算 ${mulAdd.a} × ${mulAdd.b} + ${mulAdd.c} 的值。只回答最终数字。`,
-    answer: mulAdd.a * mulAdd.b + mulAdd.c,
+    id: 'bigmul',
+    prompt: `计算 ${big.a} × ${big.b} 的精确值。只回答数字。`,
+    answer: big.a * big.b,
     exclusive: null,
     control: false,
+    category: 'arithmetic',
   });
 
-  const mul = { a: rng.int(17, 89), b: rng.int(14, 66) };
+  // 代码求值：数组 map/reduce 语义，考多步组合而不是单一口算。
+  const codeArr = Array.from({ length: 5 }, () => rng.int(2, 10));
+  const codeK = rng.int(3, 10);
+  const codeAnswer = codeArr.reduce((sum, value) => sum + value, 0) * codeK;
   questions.push({
-    id: 'mul',
-    prompt: `一箱有 ${mul.a} 个苹果，${mul.b} 箱共有多少个？只回答数字。`,
-    answer: mul.a * mul.b,
+    id: 'code-eval',
+    prompt: `表达式 [${codeArr.join(', ')}].map(x => x * ${codeK}).reduce((a, b) => a + b, 0) 的结果是多少？只回答数字。`,
+    answer: codeAnswer,
     exclusive: null,
     control: false,
+    category: 'code',
   });
 
-  const mod = { a: rng.int(200, 900), b: rng.int(7, 23) };
+  // 文本子串计数：允许重叠，考精确字符串处理；注入至少一个 "ab" 保证答案非平凡。
+  const hayChars = Array.from({ length: 48 }, () => rng.pick(['a', 'b', 'c']));
+  for (let i = 0; i < 2; i += 1) {
+    const pos = rng.int(0, hayChars.length - 1);
+    hayChars[pos] = 'a';
+    hayChars[pos + 1] = 'b';
+  }
+  const hay = hayChars.join('');
   questions.push({
-    id: 'mod',
-    prompt: `${mod.a} 除以 ${mod.b} 的余数是多少？只回答数字。`,
-    answer: mod.a % mod.b,
+    id: 'substr-count',
+    prompt: `字符串 "${hay}" 中，子串 "ab" 出现了多少次（允许重叠）？只回答数字。`,
+    answer: countOverlapping(hay, 'ab'),
     exclusive: null,
     control: false,
+    category: 'text',
   });
 
   const seq = { x: rng.int(11, 60), d: rng.int(4, 15) };
@@ -48,6 +86,7 @@ export function generateQuestions(rng: Rng): Question[] {
     answer: seq.x + 4 * seq.d,
     exclusive: null,
     control: false,
+    category: 'reasoning',
   });
 
   const even = 2 * rng.int(20, 90);
@@ -60,18 +99,27 @@ export function generateQuestions(rng: Rng): Question[] {
     answer: even,
     exclusive: [odd1, odd2],
     control: false,
+    category: 'logic',
   });
 
   const cmp = { a: rng.int(31, 80), b: rng.int(31, 80), c: rng.int(31, 80), d: rng.int(31, 80) };
   const left = cmp.a + cmp.b;
   let right = cmp.c + cmp.d;
-  if (right === left) right += 1;
+  let rightOperand = cmp.d;
+  // 平局处理：旧实现只把答案侧 right+1，题面仍展示原操作数 —— 题面两组和相等（如 125 与 125）
+  // 而 answer=126，答案键无法从题面推出，模型答 125 会被判错 = 诬告（约 1.4% 的 seed 命中）。
+  // 故平局时把展示的第二个加数同步 +1（不额外消耗 rng：同 seed 其余题面与随机流完全不变）。
+  if (right === left) {
+    rightOperand += 1;
+    right += 1;
+  }
   questions.push({
     id: 'compare',
-    prompt: `比较这两组数的和：${cmp.a} + ${cmp.b} 与 ${cmp.c} + ${cmp.d}，哪一组更大？只回答较大的那个和。`,
+    prompt: `比较这两组数的和：${cmp.a} + ${cmp.b} 与 ${cmp.c} + ${rightOperand}，哪一组更大？只回答较大的那个和。`,
     answer: Math.max(left, right),
     exclusive: null,
     control: false,
+    category: 'reasoning',
   });
 
   const count = rng.int(7, 12);
@@ -86,6 +134,7 @@ export function generateQuestions(rng: Rng): Question[] {
     answer: count,
     exclusive: null,
     control: false,
+    category: 'text',
   });
 
   const dbl = rng.int(30, 90);
@@ -95,6 +144,7 @@ export function generateQuestions(rng: Rng): Question[] {
     answer: dbl * 2 - 7,
     exclusive: null,
     control: false,
+    category: 'instruction',
   });
 
   const days = rng.int(4, 60);
@@ -104,6 +154,7 @@ export function generateQuestions(rng: Rng): Question[] {
     answer: days * 24,
     exclusive: null,
     control: false,
+    category: 'arithmetic',
   });
 
   const json = { a: rng.int(120, 900), b: rng.int(11, 110) };
@@ -113,6 +164,7 @@ export function generateQuestions(rng: Rng): Question[] {
     answer: json.a - json.b,
     exclusive: null,
     control: false,
+    category: 'data',
   });
 
   const area = { a: rng.int(17, 80), b: rng.int(11, 40) };
@@ -122,15 +174,18 @@ export function generateQuestions(rng: Rng): Question[] {
     answer: area.a * area.b,
     exclusive: null,
     control: false,
+    category: 'arithmetic',
   });
 
-  const pct = { a: rng.int(2, 9) * 100, p: rng.pick([15, 25, 35, 45]) };
+  // 模幂：大指数必须用快速幂，考算法实现而不是查表/近似。
+  const pow = { base: rng.int(3, 51), exponent: rng.int(10, 61), modulus: rng.int(97, 998) };
   questions.push({
-    id: 'percent',
-    prompt: `${pct.a} 的 ${pct.p}% 是多少？只回答数字。`,
-    answer: (pct.a * pct.p) / 100,
+    id: 'modpow',
+    prompt: `计算 ${pow.base}^${pow.exponent} mod ${pow.modulus} 的值。只回答数字。`,
+    answer: modPow(pow.base, pow.exponent, pow.modulus),
     exclusive: null,
     control: false,
+    category: 'code',
   });
 
   const add1 = { a: rng.int(3, 9), b: rng.int(3, 9) };
@@ -140,6 +195,7 @@ export function generateQuestions(rng: Rng): Question[] {
     answer: add1.a + add1.b,
     exclusive: null,
     control: true,
+    category: 'control',
   });
   questions.push({
     id: 'control-months',
@@ -147,6 +203,7 @@ export function generateQuestions(rng: Rng): Question[] {
     answer: 12,
     exclusive: null,
     control: true,
+    category: 'control',
   });
   const mul1 = { a: rng.int(2, 9), b: rng.int(2, 9) };
   questions.push({
@@ -155,42 +212,226 @@ export function generateQuestions(rng: Rng): Question[] {
     answer: mul1.a * mul1.b,
     exclusive: null,
     control: true,
+    category: 'control',
   });
 
   return rng.shuffle(questions);
 }
 
-export function checkAnswer(text: string, question: Question): boolean {
-  // 千分位逗号归一：模型常答 "7,718"，按 -?\d+ 切分会拆成 7 和 718 两个数，漏判正确答案。
-  const normalized = text.replace(/\d{1,3}(?:,\d{3})+/g, (m) => m.replace(/,/g, ''));
-  // 小数必须整体解析：整数题答 "42.5" 不能因包含 42 而被判对（旧 -?\d+ 只是截断整数部分）。
-  const numbers = [...normalized.matchAll(/-?\d+(?:\.\d+)?/g)].map((m) => Number(m[0]));
-  const hasAnswer = numbers.includes(question.answer);
-  // 否定语境（"不是 42，是 43" / "11（不是 12）"）：正确答案只出现在被否定的位置时不算答对，
-  // 否则答错的端点会被「排除法复述」洗白。仍保留原有宽松口径（"7,718 或 9,999" 计对）：
-  // 题面要求只回答数字，多写的数字不单独定罪，只要有一处肯定作答即计对。
-  let answerAffirmed = false;
-  for (const match of normalized.matchAll(/-?\d+(?:\.\d+)?/g)) {
-    if (Number(match[0]) !== question.answer) continue;
-    const before = normalized.slice(Math.max(0, match.index - 8), match.index);
-    const after = normalized.slice(match.index + match[0].length, match.index + match[0].length + 2);
-    if (NEGATED_BEFORE.test(before)) continue;
-    // 答案后紧跟问号属复述题面（"42? not 42, is 43"），不算模型自己的肯定作答。
-    if (/^[?？]/.test(after)) continue;
-    answerAffirmed = true;
-  }
-  if (hasAnswer && !answerAffirmed) {
-    // 答案只出现在否定/复述位置（"不是 42"、"42? not 42"）：没有任何一处肯定作答，不算答对。
-    return false;
-  }
-  if (question.exclusive && question.exclusive.length > 0) {
-    const hasDistractor = question.exclusive.some((d) => numbers.includes(d));
-    return hasAnswer && !hasDistractor;
-  }
-  return hasAnswer;
+interface NumberToken {
+  value: number;
+  start: number;
+  end: number;
 }
 
-const NEGATED_BEFORE = /(?:不是|并非|而不是|而非|非|not|isn'?t|no)\s*$/i;
+interface FinalCandidate {
+  value: number;
+  /** 终答标记在规范化文本中的位置；位置最后者优先。 */
+  markerIndex: number;
+  numberStart: number;
+  numberEnd: number;
+}
+
+/** 终答标记：只认明确的收束语，普通叙述里的「答案」不抢判。 */
+const FINAL_MARKER_RE =
+  /正确答案|最终答案|答案\s*(?:是|为|不是|并非|[:：])|所以[^。；;!?！？\n]{0,12}?是|结果\s*(?:是|为)|final\s+answer|answer\s*(?:is|[:：])|更正为|修正为|应该是|应为|actually|should\s+be|=[ \t]*(?=-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?[ \t]*[。.]?[ \t]*$)/gim;
+
+const NOT_ONLY_BEFORE = /(?:\bnot\s+(?:only|just|merely)\b|不只是|不仅是|不仅)[^,;.!?\n]{0,24}$/i;
+const NEGATED_BEFORE =
+  /(?:不是|并非|而不是|而非|非|不等于|不是答案|不可能是|不能是|不应是|不应该是|不会是|\bnot|\bisn['’]?t|\bno|\bnever|\b(?:cannot|couldn't|mustn't|shouldn't)\s+be|\b(?:can|could|must|should)\s+not\s+be)\s*$/i;
+
+/**
+ * 答案文本规范化：
+ * - NFKC 统一全角数字/符号；
+ * - 只把数字前的 Unicode 减号统一成 ASCII '-'（避免把 5-3 的运算符误当负号）；
+ * - 千分位逗号只在完整分组时去掉（"1,2" 不能被拼成 12）；
+ * - LaTeX 外壳保留内容且用等长空格填充，保证终答标记位置不漂移。
+ */
+function normalizeAnswerText(text: string): string {
+  let out = text.normalize('NFKC');
+  out = out.replace(/[\u2212\u2013\u2014](?=\d)/g, '-');
+  out = out.replace(/(?<!\d)\d{1,3}(?:,\d{3})+(?!\d)/g, (m) => m.replace(/,/g, ''));
+  return out;
+}
+
+function stripLatexShellsPreservingLength(text: string): string {
+  let out = text;
+  for (let pass = 0; pass < 2; pass += 1) {
+    out = out.replace(/\\(?:boxed|text)\s*\{([^{}]*)\}/g, (whole: string, inner: string) => {
+      const offset = Math.max(0, whole.indexOf(inner));
+      return `${' '.repeat(offset)}${inner}${' '.repeat(Math.max(0, whole.length - offset - inner.length))}`;
+    });
+  }
+  return out;
+}
+
+function extractNumberTokens(text: string): NumberToken[] {
+  const tokens: NumberToken[] = [];
+  // 负号只在不是数字/小数点之后时才算数字的一部分："5-3" 解析为 5 和 3，而不是 5 和 -3。
+  // 科学计数法整体作为一个 token（"1e8"=100000000、"1.035e3"=1035）：大数答案（bigmul 可达 1e8）
+  // 用科学计数法给出仍是正确答案，不得漏判。指数须紧跟 e/E 与数字，"42 elephants" 不会被误并。
+  for (const match of text.matchAll(/(?<![\d.])-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g)) {
+    const start = match.index ?? 0;
+    tokens.push({ value: Number(match[0]), start, end: start + match[0].length });
+  }
+  return tokens;
+}
+
+function numbersEqual(a: number, b: number): boolean {
+  // 题集答案均为安全整数；42.0 与 42 解析后天然相等，无需相对容差。
+  // 大数若使用相对容差，1 亿附近会误收 ±0.05 的非精确答案。
+  return a === b;
+}
+
+const ARITHMETIC_OPERATOR = /[+\-×*÷/^]/;
+
+/**
+ * 数字两侧紧邻算术运算符且另一侧也是数字/小数点时，该数字只是表达式操作数，
+ * 不是独立终答；没有 `=` 给出结果前不得当答案计分（"5-3" 不能判成 3 对）。
+ */
+function isArithmeticOperandAt(text: string, token: NumberToken): boolean {
+  let before = token.start - 1;
+  while (before >= 0 && /\s/.test(text[before] ?? '')) before -= 1;
+  let after = token.end;
+  while (after < text.length && /\s/.test(text[after] ?? '')) after += 1;
+  const prevChar = before >= 0 ? text[before] ?? '' : '';
+  const nextChar = after < text.length ? text[after] ?? '' : '';
+  let beforePrev = before - 1;
+  while (beforePrev >= 0 && /\s/.test(text[beforePrev] ?? '')) beforePrev -= 1;
+  let afterNext = after + 1;
+  while (afterNext < text.length && /\s/.test(text[afterNext] ?? '')) afterNext += 1;
+  const prevPrevChar = beforePrev >= 0 ? text[beforePrev] ?? '' : '';
+  const nextNextChar = afterNext < text.length ? text[afterNext] ?? '' : '';
+  if (ARITHMETIC_OPERATOR.test(prevChar) && /[\d.]/.test(prevPrevChar)) return true;
+  if (ARITHMETIC_OPERATOR.test(nextChar) && /[\d.]/.test(nextNextChar)) return true;
+  return false;
+}
+
+function finalNumberWithin(text: string, start: number, limit: number): NumberToken | null {
+  const tokens = extractNumberTokens(text.slice(start))
+    .filter((token) => token.start <= limit)
+    .map((token) => ({ ...token, start: start + token.start, end: start + token.end }))
+    .filter((token) => !isArithmeticOperandAt(text, token));
+  const first = tokens[0];
+  if (first === undefined) return null;
+  // 「答案不是 43，是 42」的终答是 42，不是被否定的 43；若窗口内只有否定数字，
+  // 仍保留首个候选，让调用方识别「最终答案不是 42」并阻止更早的 42 被回退复活。
+  return tokens.find((token) => !isNegatedAt(text, token)) ?? first;
+}
+
+function isPostNegated(tail: string): boolean {
+  const leading = '[ \\t,，;；]*';
+  // 复述题面的问号："42? not 42"；括号内的「错误/是错的」与 "is/was wrong"
+  // 也算否定，但「（不是 43）」只否定 43，不能反过来作废前面的 42；「（此答案不正确）」指代的是它前面的候选值。
+  if (/^[ \t,，;；]*[?？]/.test(tail)) return true;
+  if (
+    new RegExp(
+      `^${leading}[（(]?[ \\t]*(?:(?:此|该|这个)?(?:答案|回答|结果)[ \\t]*)?(?:(?:是)?(?:错的|错误的|错了|不对|不正确|有误)|错误|(?:(?:is|are|was|were)\\s+(?:definitely\\s+|clearly\\s+|actually\\s+)?)?(?:wrong|incorrect)\\b)`,
+      'i',
+    ).test(tail)
+  ) {
+    return true;
+  }
+  if (
+    new RegExp(
+      `^${leading}(?:(?:is|are|was|were)\\s+not|(?:is|are|was|were)n['’]?t|not)\\b(?!\\s*-?\\d)`,
+      'i',
+    ).test(tail)
+  ) {
+    return true;
+  }
+  if (new RegExp(`^${leading}(?:不是|并非)(?!\\s*-?\\d)`).test(tail)) return true;
+  return false;
+}
+
+function isNegatedAt(text: string, token: NumberToken): boolean {
+  const before = text.slice(Math.max(0, token.start - 16), token.start);
+  const notOnly = NOT_ONLY_BEFORE.test(before);
+  if (!notOnly && NEGATED_BEFORE.test(before)) return true;
+  return isPostNegated(text.slice(token.end, token.end + 32));
+}
+
+export function checkAnswer(text: string, question: Question): boolean {
+  const normalized = normalizeAnswerText(text);
+  const stripped = stripLatexShellsPreservingLength(normalized);
+
+  // \boxed{...} 是明确的终答标记；取框内最后一个数字。嵌套 \text 用非贪婪匹配，
+  // 数字提取本身不受影响（框内最后一个数字即终答）。
+  const finals: FinalCandidate[] = [];
+  for (const match of normalized.matchAll(/\\boxed\s*\{([\s\S]*?)\}/g)) {
+    const inner = match[1] ?? '';
+    const innerTokens = extractNumberTokens(inner);
+    const last = innerTokens[innerTokens.length - 1];
+    if (last === undefined) continue;
+    const markerIndex = match.index ?? 0;
+    const innerOffset = Math.max(0, match[0].indexOf(inner));
+    const numberStart = markerIndex + innerOffset + last.start;
+    const absoluteToken = {
+      value: last.value,
+      start: numberStart,
+      end: numberStart + (last.end - last.start),
+    };
+    if (isArithmeticOperandAt(normalized, absoluteToken)) continue;
+    finals.push({
+      value: last.value,
+      markerIndex,
+      numberStart,
+      numberEnd: numberStart + (last.end - last.start),
+    });
+  }
+  for (const match of stripped.matchAll(FINAL_MARKER_RE)) {
+    if (match.index === undefined) continue;
+    const token = finalNumberWithin(stripped, match.index + match[0].length, 12);
+    if (token === null) continue;
+    finals.push({
+      value: token.value,
+      markerIndex: match.index,
+      numberStart: token.start,
+      numberEnd: token.end,
+    });
+  }
+
+  // 终答位置最后者优先。最后终答否定目标值时直接判错，不能拿更早的肯定出现「复活」；
+  // 只有否定的是其他值时才回退宽松匹配（如「答案不是 43，是 42」）。
+  const lastFinal = finals.sort((a, b) => a.markerIndex - b.markerIndex)[finals.length - 1];
+  if (lastFinal !== undefined) {
+    const negated = isNegatedAt(stripped, {
+      value: lastFinal.value,
+      start: lastFinal.numberStart,
+      end: lastFinal.numberEnd,
+    });
+    if (!negated) return numbersEqual(lastFinal.value, question.answer);
+    // 最后终答明确否定目标值时，直接判错；宽松回退不得拿更早的肯定出现把该终答“复活”。
+    // 若被否定的是其他值（如「答案不是 43，是 42」），仍允许回退寻找肯定的目标值。
+    if (numbersEqual(lastFinal.value, question.answer)) return false;
+  }
+
+  // 无可用终答：保留宽松口径——任一肯定位置命中即对。但被否定的同一出现不得算肯定，
+  // 纯算术表达式的操作数也不得冒充终答（"5-3" 不是 3）。
+  const tokens = extractNumberTokens(stripped);
+  if (
+    !tokens.some(
+      (token) =>
+        numbersEqual(token.value, question.answer) &&
+        !isNegatedAt(stripped, token) &&
+        !isArithmeticOperandAt(stripped, token),
+    )
+  ) {
+    return false;
+  }
+
+  // exclusive 只在干扰项确实不在题面时生效：题面已列出的数字是选项，不是模型额外泄漏。
+  if (question.exclusive && question.exclusive.length > 0) {
+    const promptNumbers = extractNumberTokens(normalizeAnswerText(question.prompt)).map((token) => token.value);
+    const active = question.exclusive.filter(
+      (distractor) => !promptNumbers.some((value) => numbersEqual(value, distractor)),
+    );
+    if (active.length > 0 && tokens.some((token) => active.some((value) => numbersEqual(token.value, value)))) {
+      return false;
+    }
+  }
+  return true;
+}
 
 /** 剔除后有效分母低于原主问题数的 80% → 不再出分（样本太少，比例无统计意义），判 insufficient。 */
 const MIN_USABLE_RATIO = 0.8;
@@ -263,12 +504,19 @@ async function assessQualityReference(
       budget: PROBE_BUDGETS.quality,
       retryBudget: PROBE_BUDGETS.qualityRetry,
     });
-    if (!call.result.ok || call.starved || isBlankAnswer(call.result)) {
+    // 与主侧判定契约同口径（见上方 ①）：starved（finish=length）但截断正文已含答案 → 仍计可用并按对/错入配对；
+    // 仅 starved 且未命中答案、或请求失败 / 空响应才剔除配对分母。
+    // 旧实现对参考侧一刀切剔除 starved：两侧规则不一致，会把参考可用率与配对样本量系统性压低（漏检方向）。
+    const referenceStarved = call.starved;
+    const referenceBlank = isBlankAnswer(call.result);
+    const referenceHit = checkAnswer(call.result.text, question);
+    const referenceUsable =
+      call.result.ok && ((!referenceStarved && !referenceBlank) || (referenceStarved && referenceHit));
+    if (!referenceUsable) {
       unusableIds.push(mainSample.sampleId);
       continue;
     }
     pairedUsable += 1;
-    const referenceHit = checkAnswer(call.result.text, question);
     if (referenceHit) referenceCorrect += 1;
     if (mainSample.correct) pairedMainCorrect += 1;
     if (referenceHit !== mainSample.correct) {
@@ -366,8 +614,8 @@ export async function probeQuality(ctx: ProbeCtx): Promise<ProbeOutcome> {
   let mainEmpty = 0;
   let controlEmpty = 0;
   let controlStarved = 0;
-  // v0.2.2 两次机会口径：retriedCount = 触发复采样的主问题数（含复采样失败/starved 的），
-  // recoveredCount = 复采样答对（按正确计）的主问题数。
+  // v0.2.2 复采样语义（v0.3.0 保持）：retriedCount = 触发复采样的主问题数（含复采样失败/starved 的），
+  // recoveredCount = 复采样答对的主问题数（只记 main_recovered 证据，不改变首答计分）。
   let retriedCount = 0;
   let recoveredCount = 0;
   let blankRetriedCount = 0;
@@ -479,8 +727,8 @@ export async function probeQuality(ctx: ProbeCtx): Promise<ProbeOutcome> {
       mainCorrect += 1;
     } else {
       // v0.2.2 抗噪（F1）：干净答错 = 拿到答案（ok 且非 starved）但判错。仅对主问题复采样一次
-      // （同题同 messages、temperature 0.7），复采样答对按两次机会口径计为正确；复采样仍错或
-      // 未产出可用答案则维持判错。控制题/starved/请求失败分支不触发（不得扩大复采样面）。
+      // （同题同 messages、temperature 0.7），复采样答对只记入 main_recovered 证据，不改变 pass@1；
+      // 复采样仍错或未产出可用答案则维持首答判错。控制题/starved/请求失败分支不触发（不得扩大复采样面）。
       retriedCount += 1;
       const resampleBudget = call.retried ? PROBE_BUDGETS.qualityRetry : PROBE_BUDGETS.quality;
       const resampleRequest: ChatRequest = { model: ctx.cfg.model, messages, temperature: 0.7, max_tokens: resampleBudget };
@@ -499,17 +747,18 @@ export async function probeQuality(ctx: ProbeCtx): Promise<ProbeOutcome> {
         recoveredCount += 1;
         findings.push({
           level: 'info',
-          message: `题 ${sampleId} 首答错误、复采样（temperature 0.7）答对，按两次机会口径计为正确；首答响应：${preview(call.result.text)}`,
+          message: `题 ${sampleId} 首答错误、复采样（temperature 0.7）答对，仅记为复采证据（main_recovered），不改变 pass@1 首答计分；首答响应：${preview(call.result.text)}`,
           evidenceIds: [...call.evidenceIds, resampleEvidence.id],
         });
       } else {
         wrong.push(sampleId);
-        const resampleClean = resample.ok && !isStarved(resample);
+        // 复采样空响应/截断/请求失败都不是「复采样仍错」：没有可判定的答案，不能按答错归因。
+        const resampleClean = resample.ok && !isStarved(resample) && !isBlankAnswer(resample);
         findings.push({
           level: 'warn',
           message: resampleClean
             ? `题 ${sampleId} 答错（复采样仍错；期望 ${question.answer}，首答响应：${preview(call.result.text)}）`
-            : `题 ${sampleId} 答错（复采样未产出可用答案；期望 ${question.answer}，响应：${preview(call.result.text)}）`,
+            : `题 ${sampleId} 答错（复采样未产出可用答案（空响应 ≠ 答错）；期望 ${question.answer}，响应：${preview(call.result.text)}）`,
           evidenceIds: [...call.evidenceIds, resampleEvidence.id],
         });
       }
@@ -533,6 +782,21 @@ export async function probeQuality(ctx: ProbeCtx): Promise<ProbeOutcome> {
   if (recoveredCount > 0) metrics['recovered'] = recoveredCount;
   if (blankRetriedCount > 0) metrics['blank_retried'] = blankRetriedCount;
   if (streamFallbackCount > 0) metrics['stream_fallbacks'] = streamFallbackCount;
+
+  // 分项类目只做诊断：分母只含可判定首答（含 starved 截断正文命中），复采样恢复只计 total
+  // 不计首答 correct；空响应/失败/截断无答案不计入，避免把「没答」当「答错」污染类目。
+  const categoryStats = new Map<string, { correct: number; total: number }>();
+  for (const sample of mainFirst) {
+    const category = sample.question.category;
+    if (category === undefined || category.length === 0 || category === 'control') continue;
+    const entry = categoryStats.get(category) ?? { correct: 0, total: 0 };
+    entry.total += 1;
+    if (sample.correct) entry.correct += 1;
+    categoryStats.set(category, entry);
+  }
+  for (const [category, stats] of [...categoryStats.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    metrics[`category_${category}`] = `${stats.correct}/${stats.total}`;
+  }
   if (streamFallbackCount > 0) {
     findings.push({
       level: 'info',
@@ -594,46 +858,13 @@ export async function probeQuality(ctx: ProbeCtx): Promise<ProbeOutcome> {
   }
 
   // —— pass@1 判定（阈值不变：0.9/0.6；语义从「两次机会」改为「首答」）——
-  // fail 增设复采前提（图纸双审必修）：首答 <0.6 且复采样仍未恢复至 0.6 线才判 fail（定论级）；
-  // 复采恢复到 ≥0.6 视为随机失误，降为 warn 不定罪。pass 只认首答：复采样答对绝不把端点
-  // 抬进 pass——识别「重复提问」后策略性作答的端点无法借第二次机会洗白。
+  // pass 既要求可用样本首答 ≥90%，也要求主问题覆盖 ≥90%：2 题空响应 + 10 题全对
+  // 不能因剔除分母而洗成 100。fail 需同时满足首答 <0.6、复采后仍 <0.6、首答准确率
+  // 95% Wilson 上界 <0.6；上界未排除 60% 时降 warn 并披露样本不足。
   const pass1 = firstCorrect / usable;
   const twoChance = mainCorrect / usable;
-  // 分母口径维持「可用样本」：空响应/失败/截断（含推理占满预算）样本已按既有裁决剔除，
-  // 且 MIN_USABLE_RATIO=0.8 保证被剔除比例不超过 20%；把无答案样本算回分母等于把
-  // 「未获得答案」当「答错」，会误伤预算被推理吃掉的正常端点（2026-11 复核驳回该改法）。
-  let score: number;
-  let level: ProbeOutcome['level'];
-  let whitewashRescued = false;
-  const recoveredNote = recoveredCount > 0 ? `，复采样恢复 ${recoveredCount} 题` : '';
-  if (pass1 >= 0.9) {
-    level = 'pass';
-    score = Math.round(pass1 * 100);
-  } else if (pass1 >= 0.6) {
-    level = 'warn';
-    score = Math.round(pass1 * 100);
-  } else if (twoChance >= 0.6) {
-    // 首答跌破 0.6 线但复采样恢复：随机失误不定罪，warn + 两次机会口径封顶 80
-    //（识别重复提问的端点即便复采全对也只能拿 80，不得接近满分洗白）。
-    level = 'warn';
-    score = Math.min(Math.round(twoChance * 100), 80);
-    whitewashRescued = true;
-  } else {
-    level = 'fail';
-    score = Math.round(pass1 * 100);
-  }
-
-  if (referenceAssessment.systematicLevel !== null) {
-    const cap = referenceAssessment.systematicLevel === 'fail' ? 45 : 70;
-    score = Math.min(score, cap);
-    if (referenceAssessment.systematicLevel === 'fail' || level === 'pass') {
-      level = referenceAssessment.systematicLevel;
-    }
-  }
-
-  // 准确率 95% 双侧 Wilson 置信区间（z=1.96）：小样本下点估计不可靠，区间只披露、不参与判定
-  //（0.9/0.6 阈值口径不变），供报告读者自行评估「10/10」与「40/40」的证据强度差异。
-  // 区间基于首答样本（与主指标同口径）。
+  const mainCoverage = usable / mainTotal;
+  // CI 先算：fail 门控需要 95% 上界；指标与证据强度输出保持原口径（首答/可用样本）。
   const ciLow = wilsonLowerBound(firstCorrect, usable, 1.96);
   const ciHigh = wilsonUpperBound(firstCorrect, usable, 1.96);
   const ciWidth = ciHigh - ciLow;
@@ -652,16 +883,81 @@ export async function probeQuality(ctx: ProbeCtx): Promise<ProbeOutcome> {
     evidenceIds: [],
   });
 
+  let score: number;
+  let level: ProbeOutcome['level'];
+  let whitewashRescued = false;
+  let coverageLimited = false;
+  let significanceLimited = false;
+  const recoveredNote = recoveredCount > 0 ? `，复采样恢复 ${recoveredCount} 题` : '';
+  if (pass1 >= 0.9 && mainCoverage >= 0.9) {
+    level = 'pass';
+    score = Math.round(pass1 * 100);
+  } else if (pass1 >= 0.6) {
+    // 可用样本首答达标但主问题覆盖不足：不判 pass，按覆盖比例计分（2 空响应 + 10 全对 = 83）。
+    level = 'warn';
+    score = Math.round(Math.min(pass1, mainCoverage) * 100);
+    // 只有「首答本身达标、但覆盖不足」才是覆盖门控；8/12 之类的低准确率走普通 warn。
+    coverageLimited = pass1 >= 0.9 && mainCoverage < 0.9;
+    if (coverageLimited) {
+      findings.push({
+        level: 'warn',
+        message: `首答正确率按可用样本为 ${firstCorrect}/${usable}，但主问题覆盖仅 ${usable}/${mainTotal}（${mainTotal - usable} 题无有效答案被剔除）：未达 90% 覆盖通过线，不判 pass，按覆盖比例计 ${score} 分。`,
+        evidenceIds: [],
+      });
+    }
+  } else if (twoChance >= 0.6) {
+    // 首答跌破 0.6 线但复采样恢复：随机失误不定罪，warn；分数只按首答（pass@1）计，
+    // 不再给复采样加分/封顶 80——复采只是避免误判 fail，不是洗白通道。
+    level = 'warn';
+    score = Math.round(pass1 * 100);
+    whitewashRescued = true;
+  } else if (ciHigh < 0.6) {
+    level = 'fail';
+    score = Math.round(pass1 * 100);
+  } else {
+    // 首答与复采都低于 0.6，但 95% 上界仍 ≥0.6：小样本不足以排除真实准确率 ≥60%，
+    // 只降 warn 并披露，不用「疑似降智」定罪。
+    level = 'warn';
+    score = Math.round(pass1 * 100);
+    significanceLimited = true;
+    findings.push({
+      level: 'warn',
+      message: `首答 ${firstCorrect}/${usable}（${(pass1 * 100).toFixed(1)}%），复采样后 ${mainCorrect}/${usable}；首答准确率 95% 置信上界 ${(ciHigh * 100).toFixed(1)}% ≥ 60%，样本不足以排除真实准确率 ≥60%，不判 fail，建议扩样。`,
+      evidenceIds: [],
+    });
+  }
+
+  if (referenceAssessment.systematicLevel !== null) {
+    const cap = referenceAssessment.systematicLevel === 'fail' ? 45 : 70;
+    score = Math.min(score, cap);
+    if (referenceAssessment.systematicLevel === 'fail' || level === 'pass') {
+      level = referenceAssessment.systematicLevel;
+    }
+  }
+
   const excludedNote = excluded > 0 ? `，另有 ${excluded} 题因推理占满预算剔除分母` : '';
+  const coverageNote =
+    usable < mainTotal
+      ? `，主问题覆盖 ${usable}/${mainTotal}（${mainTotal - usable} 题无有效答案被剔除）`
+      : '';
+  const referenceFail = referenceAssessment.systematicLevel === 'fail';
   let headline: string;
   if (level === 'pass') {
-    headline = `质量题集通过：首答 ${firstCorrect}/${usable}（控制题全对${excludedNote}${recoveredNote}）`;
+    headline = `质量题集通过：首答 ${firstCorrect}/${usable}${coverageNote}（控制题全对${excludedNote}${recoveredNote}）`;
   } else if (level === 'warn') {
-    headline = whitewashRescued
-      ? `质量未达通过线：首答仅 ${firstCorrect}/${usable}，复采样恢复至 ${mainCorrect}/${usable}（随机失误不足以定罪${excludedNote}）`
-      : `质量未达通过线：首答 ${firstCorrect}/${usable}，错误集中在 ${wrong.slice(0, 4).join('、')}${excludedNote}${recoveredNote}`;
+    if (whitewashRescued) {
+      headline = `质量未达通过线：首答仅 ${firstCorrect}/${usable}，复采样恢复至 ${mainCorrect}/${usable}（随机失误不足以定罪${excludedNote}）`;
+    } else if (coverageLimited) {
+      headline = `质量未达通过线：首答 ${firstCorrect}/${usable}，但主问题覆盖仅 ${usable}/${mainTotal}（${mainTotal - usable} 题无有效答案被剔除，未达 90% 覆盖线）`;
+    } else if (significanceLimited) {
+      headline = `质量未达通过线：首答 ${firstCorrect}/${usable}，复采样后 ${mainCorrect}/${usable}，样本不足以排除真实准确率 ≥60%（见置信区间）`;
+    } else {
+      headline = `质量未达通过线：首答 ${firstCorrect}/${usable}，错误集中在 ${wrong.slice(0, 4).join('、')}${excludedNote}${recoveredNote}`;
+    }
   } else {
-    headline = `疑似降智：首答仅 ${firstCorrect}/${usable} 正确，复采样后 ${mainCorrect}/${usable} 仍未达 0.6 线（控制题全对），已答错 ${wrong.length} 题${excludedNote}`;
+    headline = referenceFail
+      ? `质量判定不通过：参考端点系统性优于主端点（首答 ${firstCorrect}/${usable}，参考 ${metrics['reference_main']}，见明细）`
+      : `疑似降智：首答仅 ${firstCorrect}/${usable} 正确，复采样后 ${mainCorrect}/${usable} 仍未达 0.6 线（控制题全对），已答错 ${wrong.length} 题${excludedNote}`;
   }
 
   // 恢复率防洗白（F1 裁决口径，2026-10-19 收窄为纯披露）：端点识别「重复提问」后策略性作答时，

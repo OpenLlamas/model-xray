@@ -44,6 +44,17 @@ function isPositiveIntStr(raw) {
   return /^\d+$/.test(raw) && Number.isSafeInteger(Number(raw)) && Number(raw) >= 1;
 }
 
+/** 与 src/probes/logprob.ts canonicalModel 同口径：归一前缀/大小写/`._` 分隔符，日期钉版仍区分。 */
+export function canonicalModelName(model) {
+  return String(model)
+    .trim()
+    .toLowerCase()
+    .replace(/^(?:[a-z0-9][\w.-]*\/)+/, '')
+    .replace(/[._]/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '');
+}
+
 /** 严格正数（价格）：形如数字、Number() 有限且 > 0（0 与负数都是非法值）。 */
 function isPositiveNumberStr(raw) {
   if (!/^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/.test(raw)) return false;
@@ -63,6 +74,40 @@ function isPlausibleQuotaPerUnitStr(raw) {
   if (!/^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/.test(raw)) return false;
   const value = Number(raw);
   return Number.isFinite(value) && value >= 1 && value <= 1e12;
+}
+
+/**
+ * 报错回显用的 URL 脱敏（与 src/redact.ts / scripts/serve.mjs 同口径）：
+ * 抹掉 userinfo/query/hash，遮蔽 path 段里形如 sk-xxxxxxxx 的 key 片段。
+ * 中转站常把 key 写进 query（?key=sk-xxx），原样回显等于把凭据写进页面与日志。
+ */
+function redactUrlForEcho(raw) {
+  const value = String(raw);
+  const fallback = () => {
+    const cut = value.split(/[?#]/)[0] ?? value;
+    return cut
+      .replace(/^(\s*[a-zA-Z][\w+.-]*:\/\/)[^/@]*@/, '$1')
+      .replace(/sk-[A-Za-z0-9_-]{6,}/g, 'sk-***');
+  };
+  let text;
+  try {
+    const parsed = new URL(value);
+    if (parsed.origin === 'null') return fallback();
+    const path = parsed.pathname === '/' && parsed.search === '' && parsed.hash === '' ? '' : parsed.pathname;
+    text = `${parsed.origin}${path}`;
+  } catch {
+    return fallback();
+  }
+  return text.replace(/sk-[A-Za-z0-9_-]{6,}/g, 'sk-***');
+}
+
+/**
+ * 原始串的 authority 里是否出现 `@`（与 src/cli.ts / scripts/serve.mjs 同口径）：
+ * 覆盖 `https://@host`、`https://:@host` 这类解析后 username/password 均为空的空 userinfo。
+ */
+function hasUserinfoAuthority(raw) {
+  const authority = /^[a-zA-Z][\w+.-]*:\/\/([^/?#]*)/.exec(String(raw).trimStart())?.[1] ?? '';
+  return authority.includes('@');
 }
 
 /**
@@ -200,6 +245,68 @@ export function buildCommand(input) {
     return fail(`--http-retries 必须是 0-6 的整数（429/5xx 网关拒绝的重试预算）。收到：${JSON.stringify(httpRetriesRaw)}。示例：--http-retries 2`);
   }
 
+  // 参考端点 / 专业统计指纹（与 CLI 同口径；参考端点 key 只走环境变量，不进入页面与命令串）
+  const referenceBaseUrlRaw = String(input?.referenceBaseUrl ?? '').trim();
+  const referenceModelRaw = String(input?.referenceModel ?? '').trim();
+  const fingerprint = input?.fingerprint === true;
+  const fingerprintSamplesRaw = String(input?.fingerprintSamples ?? '').trim();
+  if (referenceBaseUrlRaw !== '') {
+    let parsedReferenceUrl = null;
+    try {
+      parsedReferenceUrl = new URL(referenceBaseUrlRaw);
+    } catch {
+      return fail(`--reference-base-url 不是合法 URL。收到：${JSON.stringify(redactUrlForEcho(referenceBaseUrlRaw))}。示例：--reference-base-url https://api.openai.com/v1`);
+    }
+    if (parsedReferenceUrl.protocol !== 'http:' && parsedReferenceUrl.protocol !== 'https:') {
+      return fail(`--reference-base-url 协议必须是 http/https。收到：${JSON.stringify(redactUrlForEcho(referenceBaseUrlRaw))}。示例：--reference-base-url https://api.openai.com/v1`);
+    }
+    // 空 `?`/`#` 解析后 search/hash 为空串，但拼路径同样会错，故按原串判断（与 CLI/guard/serve 同口径）。
+    // 先判 query/fragment 再判 userinfo（两者同现时保留 query 口径文案）。
+    if (parsedReferenceUrl.search !== '' || parsedReferenceUrl.hash !== '' || referenceBaseUrlRaw.includes('?') || referenceBaseUrlRaw.includes('#')) {
+      return fail(`--reference-base-url 不得携带 query 或 fragment（凭证请走环境变量 MODEL_XRAY_REFERENCE_KEY）。收到：${JSON.stringify(redactUrlForEcho(referenceBaseUrlRaw))}。示例：--reference-base-url https://api.openai.com/v1`);
+    }
+    // 文案里不写 `user:pass` 字面量：回显断言按「不得出现 user:pass」检查凭据泄露。
+    if (parsedReferenceUrl.username !== '' || parsedReferenceUrl.password !== '' || hasUserinfoAuthority(referenceBaseUrlRaw)) {
+      return fail(`--reference-base-url 不得携带 userinfo（用户名/密码 @host）（凭证请走环境变量 MODEL_XRAY_REFERENCE_KEY）。收到：${JSON.stringify(redactUrlForEcho(referenceBaseUrlRaw))}。示例：--reference-base-url https://api.openai.com/v1`);
+    }
+  }
+  if (referenceBaseUrlRaw === '' && referenceModelRaw !== '') {
+    return fail('--reference-base-url 不能为空；参考端点 model 必须与 URL 成组出现。示例：--reference-base-url https://api.openai.com/v1 --reference-model gpt-4o');
+  }
+  if (fingerprintSamplesRaw !== '') {
+    if (
+      !/^[+-]?\d+$/.test(fingerprintSamplesRaw) ||
+      !Number.isSafeInteger(Number(fingerprintSamplesRaw)) ||
+      Number(fingerprintSamplesRaw) < 20 ||
+      Number(fingerprintSamplesRaw) > 400
+    ) {
+      return fail(`--fingerprint-samples 必须是 20-400 的整数。收到：${JSON.stringify(fingerprintSamplesRaw)}。示例：--fingerprint-samples 64`);
+    }
+    if (!fingerprint) {
+      return fail('--fingerprint-samples 必须与 --fingerprint 一起使用。示例：--fingerprint --fingerprint-samples 64 --reference-base-url https://api.openai.com/v1');
+    }
+  }
+  if (fingerprint && referenceBaseUrlRaw === '') {
+    return fail('--fingerprint 需要同模型参考端点：请填写参考端点 Base URL，并在启动控制台的终端设置 MODEL_XRAY_REFERENCE_KEY。示例：--reference-base-url https://api.openai.com/v1 --reference-model gpt-4o --fingerprint');
+  }
+  if (fingerprint) {
+    const effectiveReferenceModel = referenceModelRaw === '' ? model : referenceModelRaw;
+    const mainCanonical = canonicalModelName(model);
+    const refCanonical = canonicalModelName(effectiveReferenceModel);
+    if (mainCanonical === '' || refCanonical === '' || mainCanonical !== refCanonical) {
+      return fail(`--fingerprint 要求参考端点与请求模型为同一模型：收到 model=${JSON.stringify(model)}、reference-model=${JSON.stringify(effectiveReferenceModel)}（规范化后不一致或为空）。示例：--model gpt-4o --reference-model gpt-4o（或 openai/gpt-4o 等仅前缀/大小写/分隔符差异的同一模型名；日期钉版如 gpt-4o-2024-08-06 视为不同模型会被拒绝）`);
+    }
+  }
+  const commandHints =
+    referenceBaseUrlRaw !== ''
+      ? [
+          ...hints,
+          shell === 'cmd'
+            ? '参考端点密钥不进入命令串：请先设置环境变量 MODEL_XRAY_REFERENCE_KEY（cmd.exe: set MODEL_XRAY_REFERENCE_KEY=你的参考key）。'
+            : "参考端点密钥不进入命令串：请先设置环境变量 MODEL_XRAY_REFERENCE_KEY（bash/zsh: export MODEL_XRAY_REFERENCE_KEY=你的参考key；PowerShell: $env:MODEL_XRAY_REFERENCE_KEY='你的参考key'）。",
+        ]
+      : hints;
+
   // expect：过滤到合法集合；全不选 → 显式 --expect none（不宣称任何能力）
   const expectSelected = Array.isArray(input?.expect)
     ? input.expect.filter((v) => EXPECT_ALLOWED.includes(v))
@@ -222,10 +329,33 @@ export function buildCommand(input) {
     [baselineRaw, 'baseline', 'baseline.json'],
     // 价格兜底页同样要进引用健全性检查：它走 quote() 输出，cmd 模式下双引号/"%"/换行会破坏引用甚至注入命令。
     [declaredPricePageRaw, 'declared-price-page', '/pricing'],
+    [referenceBaseUrlRaw, 'reference-base-url', 'https://api.openai.com/v1'],
+    [referenceModelRaw, 'reference-model', 'gpt-4o'],
   ]) {
     if (badChars.test(raw)) {
       return fail(`--${flag} 含有${badCharsLabel}，无法可靠地在终端中引用。收到：${JSON.stringify(raw)}。示例：--${flag} ${example}`);
     }
+  }
+
+  // 主 --base-url 与参考端点同口径校验（协议 / query / fragment / userinfo），回显一律走 redactUrlForEcho：
+  // 否则含 ?key=sk-xxx 或 user:pass@ 的 URL 会被判合法，并原样写进可复制的命令串与页面（凭证外泄）。
+  // 放在引用健全性检查之后：不改变既有报错的优先级（引号/控制字符仍先报），只补此前完全漏掉的主端点 URL 校验。
+  let parsedBaseUrl = null;
+  try {
+    parsedBaseUrl = new URL(baseUrl);
+  } catch {
+    return fail(`--base-url 不是合法 URL。收到：${JSON.stringify(redactUrlForEcho(baseUrl))}。示例：--base-url https://relay.example.com/v1`);
+  }
+  if (parsedBaseUrl.protocol !== 'http:' && parsedBaseUrl.protocol !== 'https:') {
+    return fail(`--base-url 协议必须是 http/https。收到：${JSON.stringify(redactUrlForEcho(baseUrl))}。示例：--base-url https://relay.example.com/v1`);
+  }
+  // 空 `?`/`#` 解析后 search/hash 为空串，但拼路径同样会错，故按原串判断（与 CLI/guard/serve 同口径）。
+  if (parsedBaseUrl.search !== '' || parsedBaseUrl.hash !== '' || baseUrl.includes('?') || baseUrl.includes('#')) {
+    return fail(`--base-url 不得携带 query 或 fragment（凭证请走环境变量 MODEL_XRAY_KEY）。收到：${JSON.stringify(redactUrlForEcho(baseUrl))}。示例：--base-url https://relay.example.com/v1`);
+  }
+  // 文案里不写 `user:pass` 字面量：回显断言按「不得出现 user:pass」检查凭据泄露。
+  if (parsedBaseUrl.username !== '' || parsedBaseUrl.password !== '' || hasUserinfoAuthority(baseUrl)) {
+    return fail(`--base-url 不得携带 userinfo（用户名/密码 @host）（凭证请走环境变量 MODEL_XRAY_KEY）。收到：${JSON.stringify(redactUrlForEcho(baseUrl))}。示例：--base-url https://relay.example.com/v1`);
   }
 
   // 数值 flag 不加引号（已通过上面的严格校验）；字符串参数按目标 shell 引用
@@ -255,7 +385,7 @@ export function buildCommand(input) {
   if (declaredPricePageRaw !== '') parts.push(`--declared-price-page ${quote(declaredPricePageRaw)}`);
   if (input?.readBalance === true) {
     if (!hasPriceInput) {
-      return { command: '', hints, error: '余额对账需要先填写输入/输出单价：实扣倍率 = 实际扣费 ÷（录入价×自报 usage），没有录入价就算不出应缴分母。' };
+      return { command: '', hints: commandHints, error: '余额对账需要先填写输入/输出单价：实扣倍率 = 实际扣费 ÷（录入价×自报 usage），没有录入价就算不出应缴分母。' };
     }
     parts.push('--read-balance');
   }
@@ -268,11 +398,15 @@ export function buildCommand(input) {
     return fail(`--quality-samples 必须是 1-5 的整数。收到：${JSON.stringify(qualitySamplesRaw)}。示例：--quality-samples 3`);
   }
   if (qualitySamplesRaw !== '') parts.push(`--quality-samples ${qualitySamplesRaw}`);
+  if (referenceBaseUrlRaw !== '') parts.push(`--reference-base-url ${quote(referenceBaseUrlRaw)}`);
+  if (referenceModelRaw !== '') parts.push(`--reference-model ${quote(referenceModelRaw)}`);
+  if (fingerprint) parts.push('--fingerprint');
+  if (fingerprintSamplesRaw !== '') parts.push(`--fingerprint-samples ${fingerprintSamplesRaw}`);
   if (input?.deep === true) parts.push('--deep');
   if (dryRun) parts.push('--dry-run');
   if (yes) parts.push('--yes');
 
-  return { command: parts.join(' '), hints, error: null };
+  return { command: parts.join(' '), hints: commandHints, error: null };
 }
 
 // 总评徽标：仅 fail 有结论词（不通过）；pass/warn/unknown 一律只展示分数（无「可疑/通过」档）
@@ -978,6 +1112,10 @@ if (typeof document !== 'undefined') {
       out: inputValue('f-out'),
       baseline: inputValue('f-baseline'),
       qualitySamples: inputValue('f-quality-samples'),
+      referenceBaseUrl: inputValue('f-reference-base-url'),
+      referenceModel: inputValue('f-reference-model'),
+      fingerprint: checkedValue('f-fingerprint'),
+      fingerprintSamples: inputValue('f-fingerprint-samples'),
       deep: checkedValue('f-deep'),
       dryRun: checkedValue('f-dry-run'),
     };
@@ -997,10 +1135,13 @@ if (typeof document !== 'undefined') {
     'f-price-cached-read', 'f-price-threshold', 'f-price-input2', 'f-price-output2', 'f-price-cached-read2',
     'f-expect-model-ratio', 'f-expect-completion-ratio', 'f-quota-per-usd', 'f-declared-price-page',
     'f-seed', 'f-timeout', 'f-http-retries', 'f-out', 'f-baseline', 'f-quality-samples',
+    'f-reference-base-url', 'f-reference-model', 'f-fingerprint-samples',
   ]) {
     byId(id)?.addEventListener('input', updateCommandPreview);
   }
-  for (const id of ['f-expect-vision', 'f-expect-tool', 'f-expect-thinking', 'f-deep', 'f-dry-run', 'f-read-balance']) {
+  for (const id of [
+    'f-expect-vision', 'f-expect-tool', 'f-expect-thinking', 'f-deep', 'f-dry-run', 'f-read-balance', 'f-fingerprint',
+  ]) {
     byId(id)?.addEventListener('change', updateCommandPreview);
   }
   updateCommandPreview();

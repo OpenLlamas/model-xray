@@ -1,6 +1,6 @@
 import type { AuditReport, EvidenceRecord, ProbeOutcome, ScoreEntry } from '../types.js';
 import { FAIL_LEVEL_SCORE_CAP, statusTag, verdictLabel } from '../scoring.js';
-import { collectAnomalies } from './summary.js';
+import { collectAnomalies, formatEvidenceRefs } from './summary.js';
 
 /** 固定注记：报告输出可信度评分而非真伪断言（html.ts 同步使用）。 */
 export const CREDIBILITY_NOTE = '本报告输出可信度评分与异常证据，不对模型真伪做二元断言；结论与退出码仅供 CI 门禁参考。';
@@ -26,7 +26,7 @@ export function renderMarkdown(report: AuditReport): string {
     lines.push('未发现异常');
   } else {
     for (const a of anomalies) {
-      const refs = a.evidenceIds.length > 0 ? `（证据：${a.evidenceIds.join(', ')}）` : '';
+      const refs = a.evidenceIds.length > 0 ? `（证据：${formatEvidenceRefs(a.evidenceIds)}）` : '';
       lines.push(`- **${a.level.toUpperCase()}** [${a.probe}] ${cell(a.message)}${refs}`);
     }
   }
@@ -113,7 +113,7 @@ function renderOutcome(outcome: ProbeOutcome, scoreOverride?: number | null): st
   if (outcome.findings.length > 0) {
     for (const finding of outcome.findings) {
       const tag = finding.level === 'fail' ? 'FAIL' : finding.level === 'warn' ? 'WARN' : 'INFO';
-      const refs = finding.evidenceIds.length > 0 ? `（证据：${finding.evidenceIds.join(', ')}）` : '';
+      const refs = finding.evidenceIds.length > 0 ? `（证据：${formatEvidenceRefs(finding.evidenceIds)}）` : '';
       lines.push(`- **${tag}** ${cell(finding.message)}${refs}`);
     }
     lines.push('');

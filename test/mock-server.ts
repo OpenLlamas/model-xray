@@ -99,7 +99,7 @@ export interface MockOptions {
   retellAs?: string;
   /** 独立于 mode 的组合旋钮（badrelay 标定台）：usage 等比缩放倍率，与 mode 正交 */
   scaleUsage?: number;
-  /** retry-fix：允许首答错（+1 扰动）的题面数上限，默认 3（首答错、复采样对，两次机会口径下应 100 分） */
+  /** retry-fix：允许首答错（+1 扰动）的题面数上限，默认 3（首答错、复采样对，pass@1 口径下应 warn 75） */
   retryFixPerturb?: number;
 }
 
@@ -352,8 +352,8 @@ function handle(res: ServerResponse, behavior: MockBehavior, body: Record<string
 
 /**
  * retry-fix（F1 e2e）：对「数值答案」题面注入至多 retryFixPerturb 个首答错误（+1 扰动）；
- * 同题面重放（= 复采样）返回原正确答案。效果：默认 3 个主题首答错、复采样对（两次机会口径 100 分；
- * 旧单次口径为 9/12 warn）。控制题（复用 dumb 分支同款正则）不得扰动，防止控制题失败。
+ * 同题面重放（= 复采样）返回原正确答案。效果：默认 3 个主题首答错、复采样对（pass@1 口径 9/12 warn 75；
+ * 复采样仅记 main_recovered 证据）。控制题（复用 dumb 分支同款正则）不得扰动，防止控制题失败。
  */
 function applyRetryFix(behavior: MockBehavior, userText: string, reply: string): string {
   if (behavior.mode !== 'retry-fix') return reply;
@@ -374,6 +374,26 @@ function applyRetryFix(behavior: MockBehavior, userText: string, reply: string):
     return String(Number(reply.trim()) + 1);
   }
   return reply;
+}
+
+function countOverlapping(text: string, needle: string): number {
+  let count = 0;
+  for (let i = 0; i + needle.length <= text.length; i += 1) {
+    if (text.startsWith(needle, i)) count += 1;
+  }
+  return count;
+}
+
+function modPow(base: number, exponent: number, modulus: number): number {
+  let result = 1 % modulus;
+  let b = base % modulus;
+  let e = exponent;
+  while (e > 0) {
+    if (e % 2 === 1) result = (result * b) % modulus;
+    b = (b * b) % modulus;
+    e = Math.floor(e / 2);
+  }
+  return result;
 }
 
 function solve(
@@ -437,7 +457,7 @@ function solve(
 
   if (behavior.mode === 'dumb') {
     const mathish =
-      /[×*]|除以|余数|等于|hours|Multiply|JSON|偶数|面积|%|多少个|下一项|更大|包含几个/.test(question);
+      /[×*]|除以|余数|等于|hours|Multiply|JSON|偶数|面积|%|多少个|下一项|更大|包含几个|计算|表达式|子串|出现了多少次|\bmod\b/.test(question);
     const isControl =
       /一年有几个月/.test(question) ||
       /^\s*\d{1,2}\s*[+＋]\s*\d{1,2}\s*等于/.test(question) ||
@@ -451,6 +471,19 @@ function solve(
       return nums.length > 0 ? String((nums[0] as number) + 1) : '-1';
     }
   }
+
+  const codeEval = question.match(/\[([\d,\s]+)\]\.map\(x\s*=>\s*x\s*\*\s*(\d+)\)[\s\S]*\.reduce/);
+  if (codeEval) {
+    const values = codeEval[1]!.split(',').map((s) => Number(s.trim()));
+    const k = Number(codeEval[2]);
+    return String(values.reduce((sum, value) => sum + value * k, 0));
+  }
+
+  const substrCount = question.match(/字符串\s*"([^"]+)"[\s\S]*子串\s*"([^"]+)"[\s\S]*出现了多少次/);
+  if (substrCount) return String(countOverlapping(substrCount[1]!, substrCount[2]!));
+
+  const modpow = question.match(/(\d+)\s*\^\s*(\d+)\s*mod\s*(\d+)/i);
+  if (modpow) return String(modPow(Number(modpow[1]), Number(modpow[2]), Number(modpow[3])));
 
   const multi = question.match(/(\d+)\s*[×x*]\s*(\d+)\s*\+\s*(\d+)/);
   if (multi) return String(Number(multi[1]) * Number(multi[2]) + Number(multi[3]));

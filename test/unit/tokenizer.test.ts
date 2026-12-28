@@ -330,3 +330,54 @@ test('tokenizer: 语料不足时仍运行 logprob 指纹，两轮不一致可升
   assert.ok(outcome.findings.some((f) => f.level === 'warn' && /两轮独立随机 prompt/.test(f.message)));
   assert.ok(/logprob 首 token 指纹两轮不一致/.test(outcome.headline), outcome.headline);
 });
+
+test('tokenizer: logprob 题面不消耗共享 ctx.rng（下游题集不受 logprobs 支持/可疑/早停影响）', async () => {
+  const seed = 4242;
+  const fresh = createRng(seed);
+  const expected = [fresh.next(), fresh.next(), fresh.next(), fresh.next()];
+
+  const run = async (reference: OpenAIClient, mainRequests: ChatRequest[]): Promise<number[]> => {
+    const ctx = tokenizerCtx(null);
+    ctx.rng = createRng(seed);
+    ctx.client = logprobClient('A', -0.1, mainRequests);
+    ctx.referenceClient = reference;
+    ctx.referenceModel = 'gpt-4o';
+    await probeTokenizer(ctx);
+    return [ctx.rng.next(), ctx.rng.next(), ctx.rng.next(), ctx.rng.next()];
+  };
+
+  // 支持 logprobs 且两轮均不一致（进入复测轮）：12 条 logprob 请求。
+  const divergentRequests: ChatRequest[] = [];
+  const divergent = await run(logprobClient('B', -0.1, []), divergentRequests);
+  // 参考端点首题即不返回 logprobs（提前退出）：共享 rng 位置同样不得变化。
+  const unsupported = await run(logprobThenUnsupportedClient('B', -0.1, [], 0), []);
+
+  assert.deepEqual(divergent, expected, 'logprob 指纹不得消耗共享 ctx.rng');
+  assert.deepEqual(unsupported, expected, '首题早停也不得改变下游共享 rng 位置');
+
+  // 两轮题面必须互不相同（轮次派生 rng 不得退化为同一批 prompt）。
+  const logprobPrompts = divergentRequests
+    .filter((request) => request.logprobs === true)
+    .map((request) => String(request.messages[0]?.content ?? ''));
+  assert.equal(logprobPrompts.length, 12);
+  assert.equal(new Set(logprobPrompts).size, 12, `两轮 logprob 题面必须互不相同：${logprobPrompts.join(' | ')}`);
+});
+
+test('tokenizer: 模型名规范化后为空（openai/ vs anthropic/）→ 跳过 logprob 指纹且不发 logprob 请求', async () => {
+  const mainRequests: ChatRequest[] = [];
+  const referenceRequests: ChatRequest[] = [];
+  const ctx = tokenizerCtx(null);
+  ctx.cfg.model = 'openai/';
+  ctx.referenceModel = 'anthropic/';
+  ctx.client = logprobClient('A', -0.1, mainRequests);
+  ctx.referenceClient = logprobClient('A', -0.1, referenceRequests);
+  const outcome = await probeTokenizer(ctx);
+
+  assert.equal(outcome.metrics['logprob_supported'], 0);
+  assert.equal(mainRequests.filter((request) => request.logprobs === true).length, 0);
+  assert.equal(referenceRequests.filter((request) => request.logprobs === true).length, 0);
+  assert.ok(
+    outcome.findings.some((f) => f.level === 'info' && /不是同一模型/.test(f.message)),
+    JSON.stringify(outcome.findings),
+  );
+});

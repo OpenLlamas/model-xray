@@ -1,5 +1,6 @@
 import type { ChatMessage, ChatResult, Finding, ProbeCtx, Rng } from '../types.js';
 import { recordCall } from '../evidence.js';
+import { createRng } from '../random.js';
 
 /**
  * logprob 指纹（v0.3，参考端点可选增强）：
@@ -68,10 +69,14 @@ function parseTopTokens(value: unknown): TopToken[] | null {
   return out.length > 0 ? out : null;
 }
 
-/** 校验 top_logprobs 的形状与概率和：截断的 top-k 天然 ≤1，>1+ε 说明数据不可信（只降级，不定罪）。 */
+/** 校验 top_logprobs 的形状、概率和与同 token 数值自洽：截断的 top-k 天然 ≤1，>1+ε 说明数据不可信（只降级，不定罪）。 */
 function validatePosition(position: LogprobPosition): string | null {
   if (position.top.length === 0) return 'empty_top_logprobs';
-  if (!position.top.some((entry) => entry.token === position.token)) return 'top1_missing';
+  const sameToken = position.top.find((entry) => entry.token === position.token);
+  if (sameToken === undefined) return 'top1_missing';
+  // 同一响应内采样 token 与其 top 条目必须自洽（容差 1e-3 兼容上游对 top 列表的四舍五入）：
+  // 自相矛盾说明载荷被拼接/伪造，不能作为跨端点首 token 比较的依据（只降级为不可信，不定罪）。
+  if (Math.abs(sameToken.logprob - position.logprob) > 1e-3) return 'top_logprob_mismatch';
   let probabilityMass = 0;
   for (const entry of position.top) probabilityMass += Math.exp(entry.logprob);
   if (probabilityMass > 1.001) return 'probability_mass';
@@ -81,20 +86,27 @@ function validatePosition(position: LogprobPosition): string | null {
 /**
  * 从 OpenAI 兼容响应中提取第一个非空白 content token 的 logprob。
  * 同时兼容旧版 `tokens/token_logprobs/top_logprobs` 形态。无法提取时返回 null，不猜测。
+ * 首个非空白条目本身畸形（缺 token/logprob、logprob 非有限非正数、条目非对象）时按不可信剔除，
+ * 绝不跳到后续 token——位置错位会把「首 token 比较」变成跨位置比较。
  */
 export function extractFirstTokenLogprob(raw: unknown): ExtractedLogprob {
   const record = asRecord(raw);
   if (record === null) return { position: null, trusted: false, reason: 'missing_logprobs' };
 
   let position: LogprobPosition | null = null;
+  let malformed: string | null = null;
   const content = record['content'];
   if (Array.isArray(content)) {
     for (const item of content) {
       const entry = asRecord(item);
-      if (entry === null) continue;
-      const token = entry['token'];
-      const logprob = asFiniteLogprob(entry['logprob']);
-      if (typeof token !== 'string' || logprob === null || token.trim() === '') continue;
+      const token = entry === null ? undefined : entry['token'];
+      // 前导空白 token（换行/空格）按设计跳过：只比较第一个非空白 token 的位置。
+      if (typeof token === 'string' && token.trim() === '') continue;
+      const logprob = entry === null ? null : asFiniteLogprob(entry['logprob']);
+      if (entry === null || typeof token !== 'string' || logprob === null) {
+        malformed = 'malformed_first_token';
+        break;
+      }
       const top = parseTopTokens(entry['top_logprobs']);
       position = { token, logprob, top: top ?? [] };
       break;
@@ -106,8 +118,12 @@ export function extractFirstTokenLogprob(raw: unknown): ExtractedLogprob {
     if (Array.isArray(tokens) && Array.isArray(tokenLogprobs)) {
       for (let i = 0; i < tokens.length; i += 1) {
         const token = tokens[i];
+        if (typeof token === 'string' && token.trim() === '') continue;
         const logprob = asFiniteLogprob(tokenLogprobs[i]);
-        if (typeof token !== 'string' || logprob === null || token.trim() === '') continue;
+        if (typeof token !== 'string' || logprob === null) {
+          malformed = 'malformed_first_token';
+          break;
+        }
         const topRaw = Array.isArray(topLogprobs) ? asRecord(topLogprobs[i]) : null;
         const top: TopToken[] = [];
         if (topRaw !== null) {
@@ -122,6 +138,7 @@ export function extractFirstTokenLogprob(raw: unknown): ExtractedLogprob {
     }
   }
 
+  if (malformed !== null) return { position: null, trusted: false, reason: malformed };
   if (position === null) return { position: null, trusted: false, reason: 'no_content_token' };
   const invalid = validatePosition(position);
   return { position, trusted: invalid === null, reason: invalid };
@@ -268,13 +285,22 @@ async function measure(
   };
 }
 
+/**
+ * logprob 题面专用独立 rng：同源 seed 按轮次派生（两轮题面互不相同），且不推进共享 ctx.rng。
+ * 共享 rng 零消耗使下游 decoy/quality 题集不受「logprobs 是否被网关剥除、首轮是否可疑（是否进入复测轮）」
+ * 或首题早停影响——同 seed 下游题集可复算（与专业统计指纹的 rng 隔离约定一致）。
+ */
+function logprobRng(ctx: ProbeCtx, round: number): Rng {
+  return createRng(ctx.rng.seed + round * 1000003);
+}
+
 async function collectRound(
   ctx: ProbeCtx,
   referenceClient: NonNullable<ProbeCtx['referenceClient']>,
   referenceModel: string,
   round: number,
 ): Promise<{ main: LogprobVector[]; reference: LogprobVector[]; unsupported: boolean; evidenceIds: string[] }> {
-  const prompts = buildLogprobPrompts(ctx.rng, round);
+  const prompts = buildLogprobPrompts(logprobRng(ctx, round), round);
   const main: LogprobVector[] = [];
   const reference: LogprobVector[] = [];
   const evidenceIds: string[] = [];
@@ -314,7 +340,9 @@ export async function runLogprobFingerprint(ctx: ProbeCtx): Promise<LogprobFinge
   if (referenceClient === null || referenceModel === null) {
     return unsupported('未配置参考端点：跳过 logprob 指纹（单端点无法区分“同族不同权重”与“正常抖动”）。');
   }
-  if (canonicalModel(ctx.cfg.model) !== canonicalModel(referenceModel)) {
+  const mainCanonical = canonicalModel(ctx.cfg.model);
+  const referenceCanonical = canonicalModel(referenceModel);
+  if (mainCanonical === '' || referenceCanonical === '' || mainCanonical !== referenceCanonical) {
     return unsupported(
       `参考模型 ${referenceModel} 与请求模型 ${ctx.cfg.model} 不是同一模型：logprob 指纹需要同模型参考，已跳过。`,
     );

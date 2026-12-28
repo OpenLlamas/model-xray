@@ -587,3 +587,50 @@ test('responsesContentHasSignal: 非空 output_text 与 function_call 计入；�
   assert.equal(responsesContentHasSignal('text'), false);
   assert.equal(responsesContentHasSignal(undefined), false);
 });
+
+test('parseStreamPayload: choices[0] 为 null 不抛错，usage 照常解析且内容为空', () => {
+  const chunk = parseStreamPayload(
+    JSON.stringify({ choices: [null], usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 } }),
+  );
+  assert.equal(chunk?.usage?.total_tokens, 3);
+  assert.equal(chunk?.contentDelta, '');
+  assert.equal(chunk?.finishReason, null);
+});
+
+test('parseStreamPayload: choices 畸形元素（null/字符串/数组）不抛错，正常 choices 仍解析内容与 finishReason', () => {
+  for (const payload of ['{"choices":[null]}', '{"choices":["x"]}', '{"choices":[[]]}']) {
+    const chunk = parseStreamPayload(payload);
+    assert.equal(chunk?.contentDelta, '', payload);
+    assert.equal(chunk?.finishReason, null, payload);
+  }
+  const normal = parseStreamPayload(
+    JSON.stringify({ choices: [{ index: 0, delta: { content: 'hi' }, finish_reason: 'stop' }] }),
+  );
+  assert.equal(normal?.contentDelta, 'hi');
+  assert.equal(normal?.finishReason, 'stop');
+});
+
+test('parseStreamPayload: tool_calls 非对象元素（null/字符串/数组）跳过，仅保留合法条目', () => {
+  const chunk = parseStreamPayload(
+    JSON.stringify({
+      choices: [
+        {
+          index: 0,
+          delta: {
+            tool_calls: [
+              null,
+              'x',
+              [],
+              { index: 0, id: 'c1', function: { name: 'echo_nonce', arguments: '{"nonce":"A' } },
+            ],
+          },
+        },
+      ],
+    }),
+  );
+  const deltas = chunk?.toolCallDeltas ?? [];
+  assert.equal(deltas.length, 1);
+  assert.equal(deltas[0]?.index, 0);
+  assert.equal(deltas[0]?.id, 'c1');
+  assert.equal(deltas[0]?.name, 'echo_nonce');
+});

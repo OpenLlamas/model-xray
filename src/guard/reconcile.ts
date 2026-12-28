@@ -46,6 +46,7 @@ export interface ReconcilerOptions {
  * - 请求按「完成时间」归属窗口（recordCompletion 在请求 finalize 时调用）；
  * - usage 缺失/无效的请求单列计数（usageMissing），不进 cost 分母；
  * - 窗口内存在缺失/无效 usage（分母不完整，实扣倍率只会上偏）→ skipped，不出 ratio（防假阳性 fail）；
+ * - 窗口被探针直连主端点扣费覆盖（分母不含探针用量且跨窗口不对齐）→ skipped，不出 ratio；
  * - 余额不可得 / 跨端点不同源 / 分母为 0 → skipped 事件，不出 ratio；
  * - Δbalance < 0（充值/退款混入）→ skipped_recharge 事件，不出 ratio。
  */
@@ -67,8 +68,11 @@ export class Reconciler {
   private windowRequests = 0;
   private windowUsageMissing = 0;
   private windowCost = 0;
+  private externalProbesActive = 0;
+  private windowExternalProbe = false;
   private timer: ReturnType<typeof setInterval> | null = null;
   private ticking = false;
+  private currentTick: Promise<void> | null = null;
 
   constructor(options: ReconcilerOptions) {
     this.baseUrl = options.baseUrl;
@@ -93,9 +97,13 @@ export class Reconciler {
   start(): void {
     if (this.timer !== null || this.intervalMs <= 0) return;
     this.timer = setInterval(() => {
-      // 定时器回调绝不允许未处理 rejection 击穿常驻进程：任何异常降级为一行摘要
+      // 定时器回调绝不允许未处理 rejection 击穿常驻进程：任何异常降级为一行摘要（回调自身抛错同样隔离）
       this.tick(false).catch((error) => {
-        this.onSummary(`[guard] 对账周期异常（不影响转发）：${error instanceof Error ? error.message : String(error)}`);
+        try {
+          this.onSummary(`[guard] 对账周期异常（不影响转发）：${error instanceof Error ? error.message : String(error)}`);
+        } catch {
+          // 摘要回调异常不影响常驻进程
+        }
       });
     }, this.intervalMs);
   }
@@ -107,7 +115,7 @@ export class Reconciler {
     }
   }
 
-  /** 请求完成时登记：usage 有效 → 累加成本；缺失/无效 → 单列计数，不进分母。 */
+  /** 按 token 计费候选请求完成时登记（调用方对 GET/HEAD/OPTIONS 不调用）：usage 有效 → 累加成本；缺失/无效 → 单列计数。 */
   recordCompletion(usage: Usage | null): void {
     this.windowRequests += 1;
     if (usage === null) {
@@ -117,8 +125,41 @@ export class Reconciler {
     this.windowCost += computeCostUsd(usage, this.prices);
   }
 
+  /**
+   * 指纹/身份族探针直连主端点的周期审计会真实扣费，但其请求不经过 guard 代理、
+   * 完成时间与本对账窗口不对齐（窗口内发起、跨窗口完成时 Δbalance 与 cost 必然错配）。
+   * 起止均登记外部探针活动：凡被探针覆盖的对账窗口一律 skipped，不拿不完整分母硬算 ratio。
+   */
+  beginExternalProbe(): void {
+    this.externalProbesActive += 1;
+    this.windowExternalProbe = true;
+  }
+
+  endExternalProbe(): void {
+    if (this.externalProbesActive > 0) this.externalProbesActive -= 1;
+    this.windowExternalProbe = true;
+  }
+
   /** 结算当前窗口并开新窗口。final=true 用于优雅退出的末次结算。 */
   async tick(final: boolean): Promise<void> {
+    // 周期 tick 在途时普通 tick 跳过重入；但末次结算（final=true）必须先等在途 tick 收尾再执行——
+    // 否则直接跳过末次窗口，且在途 tick 恢复后的 journal.append/onSettled/roll 会落在调用方
+    // 随后的 scoreboard.final 与 journal.flush 之后（flush 只等调用瞬间的写链尾，晚入队行不被等待）。
+    while (this.ticking) {
+      if (!final) return;
+      const pending = this.currentTick;
+      if (pending !== null) await pending.catch(() => undefined);
+    }
+    const run = this.runTick(final);
+    this.currentTick = run;
+    try {
+      await run;
+    } finally {
+      if (this.currentTick === run) this.currentTick = null;
+    }
+  }
+
+  private async runTick(final: boolean): Promise<void> {
     if (this.ticking) return;
     this.ticking = true;
     try {
@@ -127,11 +168,12 @@ export class Reconciler {
       const spendDelta =
         this.lastReading !== null && reading !== null ? spendBetween(this.lastReading, reading) : null;
 
-      // 空窗静默：没有本工具请求且余额无变化（或不可比）时不产生事件，避免长期挂机刷屏
+      // 空窗静默：没有本工具转发请求、无外部探针活动且余额无变化（或不可比）时不产生事件，避免长期挂机刷屏
       if (
         !final &&
         this.windowRequests === 0 &&
         this.windowCost === 0 &&
+        !this.windowExternalProbe &&
         (spendDelta === null || spendDelta === 0)
       ) {
         this.roll(reading, endedAt);
@@ -235,11 +277,16 @@ export class Reconciler {
     const noiseFloor = Math.max(resOf(this.lastReading), resOf(reading));
     if (!settled) {
       // 判定优先级：充值（raw 符号锚定 + 分辨率噪声容差——单位无关的真经济事件）→ 窗口自身
-      // 不可判（无 usage/分母不完整）→ 单位口径无法换算 → 计算倍率。单位分支放在窗口诊断
+      // 不可判（外部探针直连扣费覆盖/无 usage/分母不完整）→ 单位口径无法换算 → 计算倍率。单位分支放在窗口诊断
       // 之后，避免「校准失败」遮蔽「窗口根本没有有效 usage」这一更上游的真实原因。
       if (spendDelta !== null && spendDelta < -noiseFloor) {
         verdict = 'skipped_recharge';
         message = `窗口内余额不降反升（Δ=${round(normalizedDelta ?? spendDelta ?? 0)}），疑充值/退款混入，作废本窗口不出倍率。`;
+      } else if (this.windowExternalProbe) {
+        verdict = 'skipped';
+        message =
+          '窗口内有指纹/身份族探针直连主端点的真实计费请求（不经过 guard 代理、分母不含探针用量且跨窗口不对齐），' +
+          '为避免虚高误报作废本窗口倍率。';
       } else if (normalizedDelta === null && unitSkipMessage === null) {
         verdict = 'skipped';
         message = '余额差值不可得，本窗口跳过对账。';
@@ -306,6 +353,8 @@ export class Reconciler {
     this.windowRequests = 0;
     this.windowUsageMissing = 0;
     this.windowCost = 0;
+    // 探针跨窗口仍在运行时，新窗口同样被探针覆盖，必须继续标脏直到探针结束后的下一个干净窗口
+    this.windowExternalProbe = this.externalProbesActive > 0;
   }
 }
 

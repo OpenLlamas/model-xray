@@ -1,5 +1,6 @@
 import { SseParser, parseStreamPayload, extractText, extractErrorMessage, validateUsage, type ToolCallDelta } from './sse.js';
 import { estimateMessageTokens } from './tokens.js';
+import { redactSecrets } from './redact.js';
 import type {
   ChatRequest,
   ChatResult,
@@ -14,8 +15,10 @@ import type {
 const RETRYABLE_STATUS = new Set([408, 409, 429, 500, 502, 503, 504]);
 /**
  * 网关层明确拒绝的状态：请求未进入推理（503 system cpu overloaded / 429 限流即典型），
- * 通常不计费，故仅这类失败后的重试不判为计费污染。408/409/500/502/504/超时/网络错误
+ * 通常不计费，故仅这类失败后的重试不判为计费污染。408/409/500/502/504
  * 可能服务端已执行并计费（POST 非幂等），保持污染口径。
+ * 超时/网络错误（status=0）**不在** RETRYABLE_STATUS 内：单次尝试即返回、绝不重试
+ * （避免对可能已计费的请求盲目重发；需要重试请调大 --timeout 或重跑整轮）。
  */
 const GATEWAY_REJECTED_STATUS = new Set([429, 503]);
 /** Retry-After 采纳上限：端点要求等待超过 5s 时不傻等（按本地退避节奏继续，宁可少样本不拖死审计）。 */
@@ -84,8 +87,9 @@ export function createClient(options: ClientOptions): OpenAIClient {
     let effectiveReq: ChatRequest = req;
     let temperatureDropped = false;
     // 计费污染标记（请求级粘性，一旦置真不再复位）：200（哪怕空正文）或「可能已执行」的
-    // 408/409/500/502/504/超时/网络错误之后才重试 → true；仅 429/503（网关层拒绝、未进入
-    // 推理、通常不计费）后的重试保持 false。billing 据此区分「可能重复计费」与「上游抖动」。
+    // 408/409/500/502/504 之后才重试 → true；仅 429/503（网关层拒绝、未进入
+    // 推理、通常不计费）后的重试保持 false。超时/网络错误（status=0）不重试，故不涉及此标记。
+    // billing 据此区分「可能重复计费」与「上游抖动」。
     let contaminating = false;
     let httpRetriesLeft = Math.max(0, options.httpRetries ?? DEFAULT_HTTP_RETRIES);
     let emptyRetriesLeft = Math.max(0, options.retries);
@@ -101,7 +105,7 @@ export function createClient(options: ClientOptions): OpenAIClient {
         await sleep(waitMs);
       }
       emit({ seq: requestSeq, attempt, kind: 'start', promptTokensEstimate });
-      lastResult = await attemptChat(chatUrl, options, effectiveReq);
+      lastResult = sanitizeResult(await attemptChat(chatUrl, options, effectiveReq), options.apiKey);
       if (
         !temperatureDropped &&
         !lastResult.ok &&
@@ -112,7 +116,7 @@ export function createClient(options: ClientOptions): OpenAIClient {
         const { temperature: _dropped, ...rest } = effectiveReq;
         effectiveReq = rest as ChatRequest;
         temperatureDropped = true;
-        lastResult = await attemptChat(chatUrl, options, effectiveReq);
+        lastResult = sanitizeResult(await attemptChat(chatUrl, options, effectiveReq), options.apiKey);
       }
       // 记录实际尝试次数：计费探针用它识别「审计窗口内存在重试」的重复计费风险
       lastResult.attempts = attempt + (temperatureDropped ? 1 : 0);
@@ -137,15 +141,17 @@ export function createClient(options: ClientOptions): OpenAIClient {
       // 可重试分类（各自独立预算，运行级总预算兜底防放大）：
       // ① 非 ok 且状态码在白名单 → 扣 httpRetries 预算。429/503 为网关层拒绝（未进入推理），
       //    不污染计费口径并优先采纳 Retry-After；408/409/500/502/504 可能已执行 → 污染。
+      //    超时/网络错误（status=0）不在白名单：单次尝试即返回（不重试）。
       // ② 200 空正文（空流/空 content）→ 扣 retries 预算，可能已按 prompt 计费 → 污染。
       //    finish_reason=length 的截断不在此重试（由探针升预算处理）。
       // ③ 其余错误绝不重试。attempts 如实递增。
       let retryable = false;
+      let contaminationOnRetry = false;
       if (!lastResult.ok && RETRYABLE_STATUS.has(lastResult.status)) {
-        if (!GATEWAY_REJECTED_STATUS.has(lastResult.status)) {
-          contaminating = true;
-        } else if (lastResult.retryAfterMs !== null) {
-          retryAfterPendingMs = lastResult.retryAfterMs;
+        if (GATEWAY_REJECTED_STATUS.has(lastResult.status)) {
+          if (lastResult.retryAfterMs !== null) retryAfterPendingMs = lastResult.retryAfterMs;
+        } else {
+          contaminationOnRetry = true;
         }
         retryable = httpRetriesLeft > 0;
       } else if (
@@ -153,13 +159,14 @@ export function createClient(options: ClientOptions): OpenAIClient {
         req.retryEmpty !== false &&
         (lastResult.error === 'empty stream' || isRetryableEmpty(lastResult))
       ) {
-        contaminating = true;
+        contaminationOnRetry = true;
         retryable = emptyRetriesLeft > 0;
       }
       if (!retryable || retryBudgetLeft <= 0) {
         lastResult.contaminatingRetry = contaminating;
         return lastResult;
       }
+      if (contaminationOnRetry) contaminating = true;
       retryBudgetLeft -= 1;
       if (lastResult.ok) emptyRetriesLeft -= 1;
       else httpRetriesLeft -= 1;
@@ -171,6 +178,51 @@ export function createClient(options: ClientOptions): OpenAIClient {
     chat,
     quotaExhausted: () => quotaError !== null,
     quotaMessage: () => quotaError,
+  };
+}
+
+/**
+ * 边界脱敏：错误文本、原始响应体、上游可控元数据与响应头可能被回显凭据（authorization 头、
+ * sk- 形态 key、JSON 凭据字段），这些字符串会进入 finding、证据与可分享报告，故在 client 边界统一抹掉；
+ * 正文/推理/工具调用/logprobs 保持原样（探测语义依赖）；运行期 key 走 runtimeSecrets：
+ * 短 key 也必须抹，短串只替换独立词边界处。
+ */
+function sanitizeResult(result: ChatResult, apiKey: string): ChatResult {
+  const options = { runtimeSecrets: [apiKey] };
+  const clean = (value: string | null): string | null => (value === null ? null : redactSecrets(value, [], options));
+  const error = clean(result.error);
+  const raw = result.raw === '' ? '' : redactSecrets(result.raw, [], options);
+  const model = clean(result.model);
+  const responseId = result.responseId === undefined ? undefined : clean(result.responseId);
+  const systemFingerprint = result.systemFingerprint === undefined ? undefined : clean(result.systemFingerprint);
+  const finishReason = clean(result.finishReason);
+  const headers: Record<string, string> | undefined = result.responseHeaders === undefined ? undefined : {};
+  let headersChanged = false;
+  for (const [name, value] of Object.entries(result.responseHeaders ?? {})) {
+    const redacted = redactSecrets(value, [], options);
+    headers![name] = redacted;
+    if (redacted !== value) headersChanged = true;
+  }
+  if (
+    error === result.error &&
+    raw === result.raw &&
+    model === result.model &&
+    responseId === result.responseId &&
+    systemFingerprint === result.systemFingerprint &&
+    finishReason === result.finishReason &&
+    !headersChanged
+  ) {
+    return result;
+  }
+  return {
+    ...result,
+    error,
+    raw,
+    model,
+    responseId,
+    systemFingerprint,
+    finishReason,
+    responseHeaders: headersChanged ? headers : result.responseHeaders,
   };
 }
 
@@ -277,6 +329,7 @@ async function readJson(
     '',
     null,
     responseHeaders,
+    raw.slice(0, 16384),
   );
 }
 
@@ -304,10 +357,28 @@ function parseSseBody(
   applySseEvents(agg, parser.feed(raw));
   applySseEvents(agg, parser.end());
   const upstreamError = agg.errorMessage;
-  if (upstreamError !== null && !hasSseSignal(agg)) {
-    return errorResult(`upstream error payload（HTTP ${status}）：${upstreamError}`, status, durationMs, '', null, responseHeaders);
+  if (upstreamError !== null) {
+    // 与 readStream / parseChatCompletionJson 同口径：错误载荷优先于残缺正文——样本判失败并把已收正文留作 partial 证据。
+    // 旧实现只在「零信号」时报错，有正文信号时静默吞掉 error（ok:true）：配额耗尽检测因此失效（error 为 null），
+    // 质量探针还会把上游中断后的残句计入分母判错 = 诬告。
+    const partial = [agg.text, agg.reasoning].filter((part) => part.length > 0).join(' ');
+    return errorResult(`upstream error payload（HTTP ${status}）：${upstreamError}`, status, durationMs, partial, null, responseHeaders);
   }
   if (!hasSseSignal(agg)) return null;
+  // 与 readStream 同口径：已有正文/推理/工具增量，却既无 finish_reason 也无 [DONE] → 连接在终止帧前关闭，
+  // 属截断流而非成功响应（半截回答不能当成功进入质量首答等分母），保留 partial 供人工复核。
+  if (agg.finishReason === null && !agg.sawDone) {
+    const partial = [agg.text, agg.reasoning].filter((part) => part.length > 0).join(' ');
+    return errorResult(
+      'stream ended without finish_reason or [DONE]（连接可能被截断）',
+      status,
+      durationMs,
+      partial,
+      null,
+      responseHeaders,
+      raw.slice(0, 16384),
+    );
+  }
   // raw 与流式路径同口径（仅供人工复核的截断原文，16KB 上限），ttftMs=null 表示「整体读取、无 TTFT 观测」
   return buildStreamResult(agg, status, durationMs, null, raw.slice(0, 16384), responseHeaders);
 }
@@ -323,14 +394,20 @@ function parseChatCompletionJson(
   durationMs: number,
   responseHeaders: Record<string, string> = {},
 ): ChatResult | null {
-  let parsed: Record<string, unknown>;
+  let parsedUnknown: unknown;
   try {
-    parsed = JSON.parse(raw) as Record<string, unknown>;
+    parsedUnknown = JSON.parse(raw);
   } catch {
     return null;
   }
+  if (typeof parsedUnknown !== 'object' || parsedUnknown === null || Array.isArray(parsedUnknown)) return null;
+  const parsed = parsedUnknown as Record<string, unknown>;
   if (!Array.isArray(parsed['choices'])) return null;
-  const choice = parsed['choices'][0] as Record<string, unknown> | undefined;
+  const rawChoice: unknown = parsed['choices'][0];
+  if (rawChoice !== undefined && (typeof rawChoice !== 'object' || rawChoice === null || Array.isArray(rawChoice))) {
+    return null;
+  }
+  const choice = rawChoice as Record<string, unknown> | undefined;
   const message = choice && typeof choice['message'] === 'object' && choice['message'] !== null
     ? (choice['message'] as Record<string, unknown>)
     : {};
@@ -382,6 +459,7 @@ interface SseAggregate {
   usage: Usage | null;
   usageRejected: UsageRejection | null;
   finishReason: string | null;
+  sawDone: boolean;
   model: string | null;
   responseId: string | null;
   systemFingerprint: string | null;
@@ -397,6 +475,7 @@ function createSseAggregate(): SseAggregate {
     usage: null,
     usageRejected: null,
     finishReason: null,
+    sawDone: false,
     model: null,
     responseId: null,
     systemFingerprint: null,
@@ -409,7 +488,10 @@ function createSseAggregate(): SseAggregate {
 /** 累积 SSE 事件；onFirstDelta 用于流式路径打 TTFT 时间戳（整体读取的 JSON 误标路径不传）。 */
 function applySseEvents(agg: SseAggregate, events: Array<{ data: string }>, onFirstDelta?: () => void): void {
   for (const event of events) {
-    if (event.data === '[DONE]') continue;
+    if (event.data === '[DONE]') {
+      agg.sawDone = true;
+      continue;
+    }
     const chunk = parseStreamPayload(event.data);
     if (!chunk) continue;
     const deltaText = chunk.contentDelta;
@@ -421,7 +503,7 @@ function applySseEvents(agg: SseAggregate, events: Array<{ data: string }>, onFi
     if (chunk.model !== null) agg.model = chunk.model;
     if (chunk.responseId !== null) agg.responseId = chunk.responseId;
     if (chunk.systemFingerprint !== null) agg.systemFingerprint = chunk.systemFingerprint;
-    if (chunk.logprobs !== null) agg.logprobs = chunk.logprobs;
+    if (chunk.logprobs !== null) agg.logprobs = mergeLogprobs(agg.logprobs, chunk.logprobs);
     if (chunk.errorMessage !== null) agg.errorMessage = chunk.errorMessage;
     if (chunk.usage) {
       agg.usage = chunk.usage;
@@ -432,6 +514,68 @@ function applySseEvents(agg: SseAggregate, events: Array<{ data: string }>, onFi
     if (chunk.finishReason) agg.finishReason = chunk.finishReason;
     for (const delta of chunk.toolCallDeltas) mergeToolDelta(agg.toolAcc, delta);
   }
+}
+
+/** 累积的 logprobs 条目上限：只用于首 token 比较与证据留存，超出部分丢弃（防畸形上游把证据撑爆）。 */
+const MAX_MERGED_LOGPROB_ENTRIES = 64;
+
+/**
+ * 有界拼接：先各自截断再拼接，绝不对上游数组做全量展开
+ * （旧实现 `[...prev, ...curr].slice(0, 64)` 会先物化两个无界数组，畸形上游可借此阻塞事件循环/撑爆内存）。
+ */
+function concatBounded(before: unknown[], after: unknown[]): unknown[] {
+  if (before.length >= MAX_MERGED_LOGPROB_ENTRIES) return before.slice(0, MAX_MERGED_LOGPROB_ENTRIES);
+  const room = MAX_MERGED_LOGPROB_ENTRIES - before.length;
+  return before.concat(after.slice(0, room));
+}
+
+/** 对任意形态的 logprobs 载荷施加同一 64 条上限（首块/单块/形状不匹配都不例外）。 */
+function boundLogprobsShape(value: unknown): unknown {
+  if (typeof value !== 'object' || value === null) return value;
+  const record = value as Record<string, unknown>;
+  if (Array.isArray(record['content'])) {
+    return { ...record, content: (record['content'] as unknown[]).slice(0, MAX_MERGED_LOGPROB_ENTRIES) };
+  }
+  if (Array.isArray(record['tokens'])) {
+    const bounded: Record<string, unknown> = { ...record };
+    for (const key of ['tokens', 'token_logprobs', 'top_logprobs', 'text_offset'] as const) {
+      const entries = record[key];
+      if (Array.isArray(entries)) bounded[key] = entries.slice(0, MAX_MERGED_LOGPROB_ENTRIES);
+    }
+    return bounded;
+  }
+  return value;
+}
+
+/**
+ * 合并多个 SSE chunk 的 logprobs：流式每个 chunk 只带本 chunk 的 token，
+ * 旧实现整对象覆盖（`agg.logprobs = chunk.logprobs`）会丢掉除最后一个 chunk 外的全部 token，
+ * 使「首个非空白 token」退化为末 token（主/参考一侧流式一侧 JSON 时更会跨位置比较）。
+ * OpenAI 形态按 `content` 顺序拼接；legacy 形态按 tokens/token_logprobs/top_logprobs/text_offset 同步拼接；
+ * 形状不匹配时退回「取后者」（保持旧行为）。所有返回路径都受 64 条上限约束。
+ */
+function mergeLogprobs(previous: unknown | null, next: unknown): unknown {
+  if (previous === null || previous === undefined) return boundLogprobsShape(next);
+  if (typeof previous !== 'object' || typeof next !== 'object' || previous === null || next === null) {
+    return boundLogprobsShape(next);
+  }
+  const prev = previous as Record<string, unknown>;
+  const curr = next as Record<string, unknown>;
+  if (Array.isArray(prev['content']) && Array.isArray(curr['content'])) {
+    return { ...curr, content: concatBounded(prev['content'] as unknown[], curr['content'] as unknown[]) };
+  }
+  if (Array.isArray(prev['tokens']) && Array.isArray(curr['tokens'])) {
+    const merged: Record<string, unknown> = { ...curr };
+    for (const key of ['tokens', 'token_logprobs', 'top_logprobs', 'text_offset'] as const) {
+      const before = prev[key];
+      const after = curr[key];
+      if (Array.isArray(before) && Array.isArray(after)) {
+        merged[key] = concatBounded(before, after);
+      }
+    }
+    return merged;
+  }
+  return boundLogprobsShape(next);
 }
 
 function hasSseSignal(agg: SseAggregate): boolean {
@@ -497,17 +641,13 @@ async function readStream(
   const agg = createSseAggregate();
   const rawParts: string[] = [];
   let rawLen = 0;
-  let sawDone = false;
   // 原始响应体（上限 64KB）：仅供「SSE 零信号时按 JSON 解析」的端点兼容回退使用
   const bodyParts: string[] = [];
   let bodyLen = 0;
 
   const handle = (events: Array<{ data: string }>): void => {
     for (const event of events) {
-      if (event.data === '[DONE]') {
-        sawDone = true;
-        continue;
-      }
+      if (event.data === '[DONE]') continue;
       if (rawLen < 16384) {
         rawParts.push(event.data);
         rawLen += event.data.length;
@@ -529,6 +669,15 @@ async function readStream(
       }
       handle(parser.feed(decoded));
     }
+    // EOF flush：放出解码器内部残留字节（截断在多字节字符中途时补 U+FFFD 交解析器，不静默吞掉）
+    const tail = decoder.decode();
+    if (tail.length > 0) {
+      if (bodyLen < 65536) {
+        bodyParts.push(tail);
+        bodyLen += tail.length;
+      }
+      handle(parser.feed(tail));
+    }
     handle(parser.end());
   } catch (error) {
     // 超时 abort / 连接中断时保留已累积的正文与推理：否则探针只看到「timeout 且零产出」，
@@ -544,6 +693,12 @@ async function readStream(
       null,
       responseHeaders,
     );
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // 异常流释放锁失败不影响结果返回
+    }
   }
 
   // HTTP 200 + 纯 error 事件流（欠费/限流/上游熔断）：按请求失败处理，避免「空正文」被当成
@@ -567,7 +722,7 @@ async function readStream(
 
   // SSE 已有正文/推理/工具增量，却既无 finish_reason 也无 [DONE]：连接在完整终止帧前关闭，
   // 属于截断流而非成功响应。绝不能因为「有正文」就把半截回答当成功（会污染 ttft 等探针）。
-  if (hasSseSignal(agg) && agg.finishReason === null && !sawDone) {
+  if (hasSseSignal(agg) && agg.finishReason === null && !agg.sawDone) {
     const partial = [agg.text, agg.reasoning].filter((part) => part.length > 0).join(' ');
     return errorResult(
       'stream ended without finish_reason or [DONE]（连接可能被截断）',
@@ -579,7 +734,7 @@ async function readStream(
     );
   }
 
-  return buildStreamResult(agg, response.status, Date.now() - started, ttftMs, rawParts.join('\n'));
+  return buildStreamResult(agg, response.status, Date.now() - started, ttftMs, rawParts.join('\n'), responseHeaders);
 }
 
 function mergeToolDelta(acc: Map<number, { id: string; name: string; args: string }>, delta: ToolCallDelta): void {
@@ -593,7 +748,10 @@ function mergeToolDelta(acc: Map<number, { id: string; name: string; args: strin
 function extractToolCalls(value: unknown): ToolCall[] {
   if (!Array.isArray(value)) return [];
   const calls: ToolCall[] = [];
-  for (const tc of value as Array<Record<string, unknown>>) {
+  for (const rawTc of value as unknown[]) {
+    // 元素可能是 null / 非对象（畸形响应）：直接读 tc['function'] 会抛 TypeError 毁掉整条响应，必须跳过。
+    if (typeof rawTc !== 'object' || rawTc === null || Array.isArray(rawTc)) continue;
+    const tc = rawTc as Record<string, unknown>;
     const fn = typeof tc['function'] === 'object' && tc['function'] !== null
       ? (tc['function'] as Record<string, unknown>)
       : {};
@@ -625,6 +783,7 @@ function errorResult(
   partialText = '',
   retryAfterMs: number | null = null,
   responseHeaders: Record<string, string> = {},
+  raw = '',
 ): ChatResult {
   return {
     ok: false,
@@ -646,7 +805,7 @@ function errorResult(
     ttftMs: null,
     durationMs,
     error: message,
-    raw: '',
+    raw,
   };
 }
 

@@ -168,7 +168,14 @@ export function parseStreamPayload(data: string): StreamChunk | null {
   }
   if (typeof parsed !== 'object' || parsed === null) return null;
   const obj = parsed as Record<string, unknown>;
-  const choice = Array.isArray(obj['choices']) ? (obj['choices'][0] as Record<string, unknown> | undefined) : undefined;
+  // choices[0] 可能是 null / 非对象（usage-only 帧的畸形变体，个别中转站会发 {"choices":[null]}）：
+  // 旧实现直接把它当对象用，choice['text'] 会抛 TypeError，整条流被 client 判成「network：流式读取中断」并丢 usage。
+  // 故非对象元素一律归一为 undefined（下游 choice && / choice !== undefined 判定随之安全）。
+  const rawChoice: unknown = Array.isArray(obj['choices']) ? obj['choices'][0] : undefined;
+  const choice =
+    typeof rawChoice === 'object' && rawChoice !== null && !Array.isArray(rawChoice)
+      ? (rawChoice as Record<string, unknown>)
+      : undefined;
   // 端点兼容：部分中转站把完整的 chat.completion 对象塞进 SSE 的 data 帧（用 message 而非 delta），
   // 旧解析只读 delta 会漏掉正文/finish_reason，表现为「200 + usage 但 empty stream」。
   // delta 优先；delta 缺失/为空对象时才回退 message（标准流式行为完全不变）。
@@ -185,7 +192,10 @@ export function parseStreamPayload(data: string): StreamChunk | null {
   const reasoning = extractText(delta['reasoning_content']) + extractText(delta['reasoning']);
   const toolCalls: ToolCallDelta[] = [];
   if (Array.isArray(delta['tool_calls'])) {
-    for (const tc of delta['tool_calls'] as Array<Record<string, unknown>>) {
+    for (const rawTc of delta['tool_calls'] as unknown[]) {
+      // 元素可能是 null / 非对象（畸形帧）：直接读 tc['function'] 会抛 TypeError 毁掉整条流，必须跳过。
+      if (typeof rawTc !== 'object' || rawTc === null || Array.isArray(rawTc)) continue;
+      const tc = rawTc as Record<string, unknown>;
       const fn = typeof tc['function'] === 'object' && tc['function'] !== null
         ? (tc['function'] as Record<string, unknown>)
         : {};

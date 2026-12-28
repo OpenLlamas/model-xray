@@ -11,7 +11,7 @@
  * - usage-scale 1.3 → billing warn（输出侧 ratio 1.5 越线），quality/identity 不受牵连；
  * - relabel         → identity fail 0（族不匹配为定论级证据）；
  * - truncate 7000   → context warn（非 --deep 仅统计信号，不指控）；
- * - retry-fix 12    → quality warn 80（首答 0/12，复采样洗白封顶）；
+ * - retry-fix 12    → quality warn 0（首答 0/12，复采样只记证据、不加分）；
  * - persona-inject  → identity warn 80（人格污染，不足以定论）；
  * - 组合（usage-scale×relabel×truncate）→ billing pass 85（截断抵消了输出侧 ratio 信号的
  *   真实遮蔽：正文被截 7000 后 visible 下降，ratio 0.733 落入正常带；shape-only 契约下不定论，

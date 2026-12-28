@@ -2,7 +2,7 @@ import type { TokenReference } from './token-reference.js';
 import type { DeclaredPricing, PricingSource, QuotaPerUnitSource } from './pricing.js';
 import type { PricingLedgerEntry, PricingLedgerWriteResult } from './pricing-ledger.js';
 
-export type ProbeId = 'identity' | 'context' | 'billing' | 'capability' | 'quality' | 'tokenizer' | 'ttft' | 'decoy';
+export type ProbeId = 'identity' | 'context' | 'billing' | 'capability' | 'quality' | 'tokenizer' | 'fingerprint' | 'ttft' | 'decoy';
 
 export type ProbeStatus = 'ok' | 'insufficient' | 'error';
 
@@ -240,6 +240,8 @@ export interface EvidenceResponse {
   logprobs?: unknown | null;
   textPreview: string;
   textChars: number;
+  /** 推理正文（reasoning_content / reasoning）字符数：纯推理响应（content 空）据此区分「端点无产出」与「只有推理」 */
+  reasoningChars: number;
   usage: Usage | null;
   /** usage 非 null 时为 null，否则为拒绝原因 */
   usageRejected: UsageRejection | null;
@@ -256,7 +258,7 @@ export interface EvidenceResponse {
   rawChars: number;
 }
 
-/** 证据来源端点：reference=参考端点（仅 tokenizer/quality 差分用），不参与主端点汇总、失败归因与费用估算。 */
+/** 证据来源端点：reference=参考端点（仅 tokenizer/fingerprint/quality 差分用），不参与主端点证据汇总、失败归因与实跑费用核算（预跑 estimateCost 仍按总请求量计入参考调用）。 */
 export type EvidenceEndpoint = 'main' | 'reference';
 
 export interface EvidenceRecord {
@@ -286,6 +288,10 @@ export interface RunConfig {
   referenceBaseUrl?: string | null;
   referenceApiKey?: string | null;
   referenceModel?: string | null;
+  /** 专业统计指纹（opt-in）：随机数分布 JSD 置换检验 + logprob 分布/几何间隙 + 分半稳定性；需同模型参考端点。 */
+  fingerprint?: boolean;
+  /** 专业统计指纹每侧随机数样本数：CLI 强制整数 [20,400]（缺省 64）；库调用方非整数向下取整、越界夹取到 [20,400]、非有限值回退 64。 */
+  fingerprintSamples?: number;
   claimedContext: number | null;
   expect: string[];
   deep: boolean;

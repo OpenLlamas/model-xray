@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,9 +11,13 @@ const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 
 const REMOTE_ARGS = ['test', '--base-url', 'https://relay.example.com/v1', '--key', 'k', '--model', 'gpt-4o'];
 
-function runCli(args: string[], timeoutMs = 120000): Promise<{ status: number | null; stdout: string; stderr: string }> {
+function runCli(
+  args: string[],
+  timeoutMs = 120000,
+  env?: NodeJS.ProcessEnv,
+): Promise<{ status: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [CLI, ...args], { windowsHide: true });
+    const child = spawn(process.execPath, [CLI, ...args], { windowsHide: true, ...(env === undefined ? {} : { env }) });
     let stdout = '';
     let stderr = '';
     const timer = setTimeout(() => {
@@ -102,6 +106,64 @@ test('cli: --dry-run sends no requests', async () => {
     assert.equal(mock.state.served, 0);
   } finally {
     mock.server.close();
+  }
+});
+
+test('cli: --help 的重试文案与实现一致（429/503 安全、408/409/500/502/504 污染、status=0 不重试）', async () => {
+  const result = await runCli(['--help']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(result.stdout.includes('--http-retries'), result.stdout);
+  assert.ok(
+    !result.stdout.includes('not billed, safe to retry'),
+    `help 不得再宣称 408/409/500/502/504 不计费可安全重试：${result.stdout}`,
+  );
+  assert.match(result.stdout, /408\/409\/429\/500\/502\/503\/504/);
+  assert.match(result.stdout, /status=0/);
+  assert.match(result.stdout, /--retries <n>[\s\S]{0,160}200 empty bodies/);
+});
+
+test('cli: 纯空白的 --model/--base-url 按缺参 exit 2（trim 后不再把空白拼进路径或 model 字段）', async () => {
+  const blankModel = await runCli([
+    'test',
+    '--base-url',
+    'https://relay.example.com/v1',
+    '--key',
+    'k',
+    '--model',
+    '   ',
+    '--dry-run',
+  ]);
+  assert.equal(blankModel.status, 2, blankModel.stderr);
+  assert.ok(blankModel.stderr.includes('--model'), blankModel.stderr);
+
+  const blankBase = await runCli(['test', '--base-url', '   ', '--key', 'k', '--model', 'gpt-4o', '--dry-run']);
+  assert.equal(blankBase.status, 2, blankBase.stderr);
+  assert.ok(blankBase.stderr.includes('--base-url'), blankBase.stderr);
+});
+
+test('cli: 带首尾空白的 --base-url/--model/--key 实跑仍命中上游（trim 后拼路径与请求体）', async () => {
+  const mock = await createMockServer({ mode: 'honest' });
+  const out = mkdtempSync(join(tmpdir(), 'model-xray-trim-'));
+  try {
+    const result = await runCli([
+      'test',
+      '--base-url',
+      `  ${mock.baseUrl}  `,
+      '--key',
+      '  sk-TESTSECRET  ',
+      '--model',
+      '  gpt-4o  ',
+      '--seed',
+      '11',
+      '--out',
+      out,
+      '--yes',
+    ]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(mock.state.served > 0, 'trim 后应真实命中上游');
+  } finally {
+    mock.server.close();
+    rmSync(out, { recursive: true, force: true });
   }
 });
 
@@ -407,4 +469,183 @@ test('cli: malformed --baseline fails fast exposing the field path', async () =>
   } finally {
     mock.server.close();
   }
+});
+
+test('cli: --fingerprint without same-model reference exits 2 with zero requests', async () => {
+  const mock = await createMockServer({ mode: 'honest' });
+  try {
+    const missing = await runCli([
+      'test',
+      '--base-url',
+      mock.baseUrl,
+      '--key',
+      'sk-TESTSECRET',
+      '--model',
+      'gpt-4o',
+      '--fingerprint',
+      '--yes',
+    ]);
+    assert.equal(missing.status, 2, missing.stderr);
+    assert.match(missing.stderr, /--fingerprint 需要同模型参考端点/);
+    assert.ok(missing.stderr.includes('示例：'), missing.stderr);
+    assert.equal(mock.state.served, 0);
+
+    const mismatch = await runCli([
+      'test',
+      '--base-url',
+      mock.baseUrl,
+      '--key',
+      'sk-TESTSECRET',
+      '--model',
+      'gpt-4o',
+      '--fingerprint',
+      '--reference-base-url',
+      mock.baseUrl,
+      '--reference-api-key',
+      'sk-REF',
+      '--reference-model',
+      'gpt-4o-mini',
+      '--yes',
+    ]);
+    assert.equal(mismatch.status, 2, mismatch.stderr);
+    assert.match(mismatch.stderr, /--fingerprint 要求参考端点与请求模型为同一模型/);
+    assert.ok(mismatch.stderr.includes('"gpt-4o-mini"'), mismatch.stderr);
+    assert.ok(mismatch.stderr.includes('示例：'), mismatch.stderr);
+    assert.equal(mock.state.served, 0);
+
+    const datePinned = await runCli([
+      'test',
+      '--base-url',
+      mock.baseUrl,
+      '--key',
+      'sk-TESTSECRET',
+      '--model',
+      'gpt-4o',
+      '--fingerprint',
+      '--reference-base-url',
+      mock.baseUrl,
+      '--reference-api-key',
+      'sk-REF',
+      '--reference-model',
+      'gpt-4o-2024-08-06',
+      '--yes',
+    ]);
+    assert.equal(datePinned.status, 2, datePinned.stderr);
+    assert.match(datePinned.stderr, /--fingerprint 要求参考端点与请求模型为同一模型/);
+    assert.ok(datePinned.stderr.includes('"gpt-4o-2024-08-06"'), datePinned.stderr);
+    assert.ok(datePinned.stderr.includes('日期钉版'), datePinned.stderr);
+    assert.ok(!datePinned.stderr.includes('或同一模型的不同日期钉版别名'), '错误示例不得承诺接受日期钉版别名');
+    assert.equal(mock.state.served, 0);
+
+    const emptyCanonical = await runCli([
+      'test',
+      '--base-url',
+      mock.baseUrl,
+      '--key',
+      'sk-TESTSECRET',
+      '--model',
+      'openai/',
+      '--fingerprint',
+      '--reference-base-url',
+      mock.baseUrl,
+      '--reference-api-key',
+      'sk-REF',
+      '--reference-model',
+      'anthropic/',
+      '--yes',
+    ]);
+    assert.equal(emptyCanonical.status, 2, emptyCanonical.stderr);
+    assert.match(emptyCanonical.stderr, /--fingerprint 要求参考端点与请求模型为同一模型/);
+    assert.ok(emptyCanonical.stderr.includes('或为空'), emptyCanonical.stderr);
+    assert.equal(mock.state.served, 0);
+
+    const normalizedAlias = await runCli([
+      'test',
+      '--base-url',
+      'https://main.example.com/v1',
+      '--model',
+      'openai/GPT-4O',
+      '--fingerprint',
+      '--reference-base-url',
+      'https://ref.example.com/v1',
+      '--reference-model',
+      'gpt-4o',
+      '--dry-run',
+    ]);
+    assert.equal(normalizedAlias.status, 0, normalizedAlias.stderr);
+    assert.equal(mock.state.served, 0);
+  } finally {
+    mock.server.close();
+  }
+});
+
+test('cli: --fingerprint-samples strict integer and pairing validation', async () => {
+  const base = [
+    'test',
+    '--base-url',
+    'https://relay.example.com/v1',
+    '--model',
+    'gpt-4o',
+    '--reference-base-url',
+    'https://ref.example.com/v1',
+    '--reference-model',
+    'gpt-4o',
+    '--dry-run',
+  ];
+  const outOfRange = await runCli([...base, '--fingerprint', '--fingerprint-samples', '999']);
+  assert.equal(outOfRange.status, 2, outOfRange.stderr);
+  assert.ok(outOfRange.stderr.includes('"999"'), outOfRange.stderr);
+  assert.ok(outOfRange.stderr.includes('示例：--fingerprint-samples 64'), outOfRange.stderr);
+
+  const nonInt = await runCli([...base, '--fingerprint', '--fingerprint-samples', '12abc']);
+  assert.equal(nonInt.status, 2, nonInt.stderr);
+  assert.ok(nonInt.stderr.includes('"12abc"'), nonInt.stderr);
+  assert.ok(nonInt.stderr.includes('示例：--fingerprint-samples 64'), nonInt.stderr);
+
+  const withoutFlag = await runCli([...base, '--fingerprint-samples', '64']);
+  assert.equal(withoutFlag.status, 2, withoutFlag.stderr);
+  assert.match(withoutFlag.stderr, /--fingerprint-samples 必须与 --fingerprint 一起使用/);
+  assert.ok(withoutFlag.stderr.includes('示例：'), withoutFlag.stderr);
+});
+
+test('cli: --fingerprint dry-run adds fingerprint estimate only when enabled', async () => {
+  const base = [
+    'test',
+    '--base-url',
+    'https://relay.example.com/v1',
+    '--model',
+    'gpt-4o',
+    '--reference-base-url',
+    'https://ref.example.com/v1',
+    '--reference-model',
+    'gpt-4o',
+    '--expect',
+    'none',
+    '--dry-run',
+  ];
+  const plain = await runCli(base);
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.ok(plain.stderr.includes('约 108 次请求'), plain.stderr);
+
+  const enabled = await runCli([...base, '--fingerprint']);
+  assert.equal(enabled.status, 0, enabled.stderr);
+  assert.ok(enabled.stderr.includes('约 248 次请求'), enabled.stderr);
+  assert.ok(enabled.stderr.includes('255,688'), enabled.stderr);
+
+  const small = await runCli([...base, '--fingerprint', '--fingerprint-samples', '20']);
+  assert.equal(small.status, 0, small.stderr);
+  assert.ok(small.stderr.includes('约 160 次请求'), small.stderr);
+
+  // dry-run 无 key 仍按参考配置预估调用量，但必须明示实跑需补 key；提供 key 后不出现该提示。
+  const cleanEnv = { ...process.env, MODEL_XRAY_REFERENCE_KEY: '' };
+  const withoutKey = await runCli(base, 120000, cleanEnv);
+  assert.equal(withoutKey.status, 0, withoutKey.stderr);
+  assert.ok(withoutKey.stderr.includes('约 108 次请求'), withoutKey.stderr);
+  assert.match(withoutKey.stderr, /实跑须补 --reference-api-key 或环境变量 MODEL_XRAY_REFERENCE_KEY/);
+
+  const withKey = await runCli([...base, '--reference-api-key', 'ref-secret'], 120000, cleanEnv);
+  assert.equal(withKey.status, 0, withKey.stderr);
+  assert.ok(withKey.stderr.includes('约 108 次请求'), withKey.stderr);
+  assert.ok(!withKey.stderr.includes('实跑须补 --reference-api-key'), withKey.stderr);
+  assert.ok(!withKey.stderr.includes('ref-secret'), 'dry-run 输出不得泄露参考 key');
 });

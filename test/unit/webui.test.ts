@@ -61,6 +61,10 @@ function fullInput() {
     out: 'reports-out',
     baseline: 'reports/baseline-x.json',
     qualitySamples: '3',
+    referenceBaseUrl: 'https://api.openai.com/v1',
+    referenceModel: 'gpt-4o',
+    fingerprint: true,
+    fingerprintSamples: '64',
     deep: true,
     dryRun: true,
     yes: false,
@@ -90,6 +94,10 @@ function minimalInput() {
     out: '',
     baseline: '',
     qualitySamples: '',
+    referenceBaseUrl: '',
+    referenceModel: '',
+    fingerprint: false,
+    fingerprintSamples: '',
     deep: false,
     dryRun: false,
     yes: false,
@@ -153,6 +161,10 @@ const ALLOWED_FLAGS = [
   '--out',
   '--baseline',
   '--quality-samples',
+  '--reference-base-url',
+  '--reference-model',
+  '--fingerprint',
+  '--fingerprint-samples',
   '--deep',
   '--dry-run',
   '--yes',
@@ -194,7 +206,8 @@ function sampleReport(overrides: Record<string, unknown> = {}) {
 test('buildCommand：全参数——含全部 flag，字符串参数单引号包裹，数值 flag 不加引号', () => {
   const result = buildCommand(fullInput());
   assert.equal(result.error, null);
-  assert.equal(result.hints.length, 3);
+  assert.equal(result.hints.length, 4);
+  assert.ok(result.hints.some((hint) => hint.includes('MODEL_XRAY_REFERENCE_KEY')), result.hints.join('\n'));
   const command = result.command;
   for (const flag of ALLOWED_FLAGS) {
     if (flag === '--yes') continue; // 全参数样例里 yes=false，不应出现
@@ -223,9 +236,16 @@ test('buildCommand：全参数——含全部 flag，字符串参数单引号包
   assert.ok(command.includes('--read-balance'), command);
   assert.ok(command.includes('--timeout 60'), command);
   assert.ok(command.includes('--quality-samples 3'), command);
+  assert.ok(command.includes("--reference-base-url 'https://api.openai.com/v1'"), command);
+  assert.ok(command.includes("--reference-model 'gpt-4o'"), command);
+  assert.ok(command.includes('--fingerprint'), command);
+  assert.ok(command.includes('--fingerprint-samples 64'), command);
   assert.ok(command.includes('--deep'), command);
   assert.ok(command.includes('--dry-run'), command);
   assert.ok(!command.includes('--yes'), command);
+  // 参考端点 key 绝不进入命令串（只走环境变量）
+  assert.ok(!command.includes('--reference-api-key'), command);
+  assert.ok(!command.includes('sk-'), command);
 });
 
 test('buildCommand：最小参数——可选 flag 全省略，expect 全不选输出 none', () => {
@@ -316,6 +336,92 @@ test('buildCommand：--quality-samples 支持 1-5；空串保持默认；非法�
     assert.ok(result.error !== null && result.error.includes('--quality-samples'), result.error ?? '');
     assert.equal(result.command, '');
   }
+});
+
+test('buildCommand：参考端点与专业统计指纹——成组校验、范围校验、key 只提示环境变量', () => {
+  const withRef = buildCommand({
+    ...minimalInput(),
+    referenceBaseUrl: 'https://api.openai.com/v1',
+    referenceModel: 'gpt-4o',
+    fingerprint: true,
+    fingerprintSamples: '20',
+  });
+  assert.equal(withRef.error, null, String(withRef.error));
+  assert.equal(withRef.hints.length, 4);
+  assert.ok(withRef.command.includes("--reference-base-url 'https://api.openai.com/v1'"), withRef.command);
+  assert.ok(withRef.command.includes("--reference-model 'gpt-4o'"), withRef.command);
+  assert.ok(withRef.command.includes('--fingerprint'), withRef.command);
+  assert.ok(withRef.command.includes('--fingerprint-samples 20'), withRef.command);
+  assert.ok(!withRef.command.includes('--reference-api-key'), withRef.command);
+  assert.ok(!withRef.command.includes('sk-'), withRef.command);
+  assert.ok(withRef.hints.some((hint) => hint.includes('MODEL_XRAY_REFERENCE_KEY')), withRef.hints.join('\n'));
+
+  // 参考端点本身（不勾指纹）也透传，启用质量配对 / tokenizer / logprob 差分
+  const refOnly = buildCommand({ ...minimalInput(), referenceBaseUrl: 'https://api.openai.com/v1' });
+  assert.equal(refOnly.error, null, String(refOnly.error));
+  assert.ok(refOnly.command.includes('--reference-base-url'), refOnly.command);
+  assert.ok(!refOnly.command.includes('--fingerprint'), refOnly.command);
+
+  // 规范化后同名（仅前缀/大小写/分隔符差异，或未填 referenceModel 回退主模型）允许；日期钉版与异模型拒绝（与 CLI 同口径）
+  for (const referenceModel of ['', 'openai/gpt-4o', 'GPT-4O']) {
+    const okSame = buildCommand({
+      ...minimalInput(),
+      referenceBaseUrl: 'https://api.openai.com/v1',
+      referenceModel,
+      fingerprint: true,
+    });
+    assert.equal(okSame.error, null, `referenceModel=${referenceModel} 应通过：${String(okSame.error)}`);
+  }
+
+  for (const input of [
+    { ...minimalInput(), referenceBaseUrl: 'not-a-url' },
+    { ...minimalInput(), referenceBaseUrl: 'ftp://api.openai.com/v1' },
+    { ...minimalInput(), referenceModel: 'gpt-4o' },
+    { ...minimalInput(), fingerprint: true },
+    { ...minimalInput(), fingerprintSamples: '64' },
+    { ...minimalInput(), referenceBaseUrl: 'https://api.openai.com/v1', fingerprintSamples: '64' },
+    { ...minimalInput(), referenceBaseUrl: 'https://api.openai.com/v1', fingerprint: true, fingerprintSamples: '19' },
+    { ...minimalInput(), referenceBaseUrl: 'https://api.openai.com/v1', fingerprint: true, fingerprintSamples: '401' },
+    { ...minimalInput(), referenceBaseUrl: 'https://api.openai.com/v1', fingerprint: true, fingerprintSamples: '20.5' },
+    { ...minimalInput(), referenceBaseUrl: 'https://api.openai.com/v1', referenceModel: 'gpt-4o-2024-08-06', fingerprint: true },
+    { ...minimalInput(), referenceBaseUrl: 'https://api.openai.com/v1', referenceModel: 'gpt-4o-mini', fingerprint: true },
+    { ...minimalInput(), model: '---', referenceBaseUrl: 'https://api.openai.com/v1', fingerprint: true },
+    { ...minimalInput(), model: '___', referenceBaseUrl: 'https://api.openai.com/v1', referenceModel: '---', fingerprint: true },
+  ]) {
+    const result = buildCommand(input);
+    assert.ok(result.error !== null, JSON.stringify(input));
+    assert.equal(result.command, '');
+  }
+
+  // 引用健全性：参考端点参数与其它字符串参数同一策略
+  for (const bad of ["https://api.openai.com/a'b", 'https://api.openai.com/a\nb']) {
+    const result = buildCommand({ ...minimalInput(), referenceBaseUrl: bad });
+    assert.ok(result.error !== null && result.error.includes('无法可靠地在终端中引用'), String(result.error));
+  }
+  const badModel = buildCommand({ ...minimalInput(), referenceBaseUrl: 'https://api.openai.com/v1', referenceModel: "o'brien" });
+  assert.ok(badModel.error !== null && badModel.error.includes('无法可靠地在终端中引用'), String(badModel.error));
+});
+
+test('buildCommand：参考端点 URL 带 query/fragment/userinfo → error，且回显必须脱敏（不得回显 query 里的 key 与 userinfo）', () => {
+  const secret = 'sk-abcdef123456';
+  for (const bad of [
+    `https://api.openai.com/v1?key=${secret}`,
+    `https://api.openai.com/v1#${secret}`,
+    `https://user:pass@api.openai.com/v1?key=${secret}`,
+    'https://user:pass@api.openai.com/v1',
+    'https://@api.openai.com/v1',
+    'https://:@api.openai.com/v1',
+    'https://api.openai.com/v1?',
+    'https://api.openai.com/v1#',
+  ]) {
+    const result = buildCommand({ ...minimalInput(), referenceBaseUrl: bad });
+    assert.ok(result.error !== null, bad);
+    assert.equal(result.command, '');
+    assert.ok(!String(result.error).includes(secret), String(result.error));
+    assert.ok(!String(result.error).includes('user:pass'), String(result.error));
+  }
+  const ok = buildCommand({ ...minimalInput(), referenceBaseUrl: 'https://api.openai.com/v1' });
+  assert.equal(ok.error, null, String(ok.error));
 });
 
 test('buildCommand：--dry-run 与 --yes 同勾 → 互斥 error', () => {
@@ -413,6 +519,34 @@ test('buildCommand：公示价锚点校验——倍率/quota 系数必须为正�
   assert.equal(
     buildCommand(minimalInput()).command,
     `model-xray test --base-url '${BASE}' --model 'gpt-4o' --expect 'none'`,
+  );
+});
+
+test('buildCommand：主 --base-url 与参考端点同口径校验（协议/query/fragment/userinfo），报错回显脱敏', () => {
+  const cases: Array<[string, RegExp]> = [
+    ['not-a-url', /合法 URL/],
+    ['ftp://relay.example.com/v1', /协议/],
+    ['file:///etc/passwd', /协议/],
+    ['https://relay.example.com/v1?key=sk-abcdef123456', /query|fragment/],
+    ['https://relay.example.com/v1#frag', /query|fragment/],
+    ['https://relay.example.com/v1?', /query|fragment/],
+    ['https://user:pass@relay.example.com/v1', /userinfo/],
+    ['https://@relay.example.com/v1', /userinfo/],
+  ];
+  for (const [baseUrl, pattern] of cases) {
+    const result = buildCommand({ ...minimalInput(), baseUrl });
+    assert.equal(result.command, '', `baseUrl=${baseUrl} 不得产出半成品命令`);
+    assert.ok(result.error !== null && pattern.test(result.error), `${baseUrl}：${String(result.error)}`);
+  }
+  const withKey = buildCommand({ ...minimalInput(), baseUrl: 'https://relay.example.com/v1?key=sk-abcdef123456' });
+  assert.ok(!String(withKey.error).includes('sk-abcdef123456'), `query 里的 key 不得回显：${String(withKey.error)}`);
+  const withUserinfo = buildCommand({ ...minimalInput(), baseUrl: 'https://user:pass@relay.example.com/v1' });
+  assert.ok(!String(withUserinfo.error).includes('user:pass'), `userinfo 不得回显：${String(withUserinfo.error)}`);
+  assert.equal(buildCommand({ ...minimalInput(), baseUrl: BASE }).error, null, '正常 base-url 不得被误伤');
+  assert.equal(
+    buildCommand({ ...minimalInput(), baseUrl: 'https://relay.example.com/v1/chat' }).error,
+    null,
+    '带路径的合法 base-url 不得被误伤',
   );
 });
 

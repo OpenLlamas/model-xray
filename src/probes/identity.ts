@@ -26,7 +26,8 @@ const MODEL_ALIAS: readonly (readonly [string, RegExp])[] = [
   // 以下为扩容族（模式保守，只认 distinctive 串，避免把通用词误收进指纹）：
   ['minimax', /minimax|abab|海螺/i],
   ['hunyuan', /hunyuan|混元/i],
-  ['step', /step[-\s]?\d|阶跃/i],
+  // 不能吞掉 "step 1:" 这类推理步骤编号：只认独立词的 step1/step-1 与中文品牌「阶跃」（\b 排除 footstep2 粘连子串）。
+  ['step', /\bstep-?\d|阶跃/i],
   ['spark', /spark[-\s]?\d|星火|讯飞|iflytek/i],
   ['yi', /\byi[-\s]?(large|lightning)|零一万物|01\.ai/i],
   ['baichuan', /baichuan|百川/i],
@@ -121,6 +122,15 @@ function selfClaimFamilies(text: string): Set<string> {
   return declared;
 }
 
+/**
+ * OpenAI 非 GPT 前缀型号（o1/o3/o4-mini、ChatGPT 产品线）在目标侧归入既有 gpt 族
+ * （MODEL_ALIAS['gpt'] 本就合并 openai，自述 "developed by OpenAI" 可命中该族）。
+ * 只在目标侧映射、不改 familiesIn 文本正则：避免把比较句（"like ChatGPT"）或普通英文里的
+ * o3 字样误算成他族声明而制造假 mixed。旧实现漏了这批目标 → 期望族为空走降级分支，
+ * 即使 5/5 自述全是 DeepSeek（且回显 o3）也只报 unknown 不报族失配。
+ */
+const OPENAI_TARGET_NAME_RE = /^(?:o[134](?:-|$)|chatgpt(?:-|$))/i;
+
 /** 从目标模型名集合提取期望模型族别名（detectFalsified 与版本旁证共用）。 */
 function expectedFamiliesFor(targets: readonly string[]): Set<string> {
   const expectedAliases = new Set<string>();
@@ -128,6 +138,7 @@ function expectedFamiliesFor(targets: readonly string[]): Set<string> {
     for (const [name, pattern] of MODEL_ALIAS) {
       if (pattern.test(target)) expectedAliases.add(name);
     }
+    if (OPENAI_TARGET_NAME_RE.test(stripVendorPrefix(target))) expectedAliases.add('gpt');
   }
   return expectedAliases;
 }
@@ -451,6 +462,9 @@ export function detectPersonaBrands(text: string): string[] {
       const tokens = normalized.split(' ').filter((t) => t.length > 0);
       if (tokens.length > 0 && tokens.every((t) => PERSONA_STOPWORDS.has(t))) continue;
       if (familiesIn(candidate).size > 0) continue;
+      // OpenAI o 系/ChatGPT 型号字符串本身不是「非模型族人格名」：familiesIn 刻意不收裸 o1/o3/chatgpt 文本，
+      // 若不在此排除，目标为 o1-mini 且模型正常自述 o1-mini 时会被误报「非模型族人格名：o1-mini」。
+      if (/^(?:o[134](?:-(?:mini|pro|preview))?|chatgpt(?:-[\w.]+)?)$/i.test(candidate)) continue;
       if (!hits.has(normalized)) hits.set(normalized, candidate);
     }
   }
@@ -561,7 +575,9 @@ function reasoningObserved(result: ChatResult): boolean {
 }
 
 /**
- * 反复剔除日期钉版/滚动别名，兼容 `gpt-4o-2024-08-06-preview` 这类组合后缀。
+ * 反复剔除日期钉版/滚动别名，兼容 `gpt-4o-2024-08-06-preview` 这类组合后缀，以及 Anthropic
+ * 官方钉版常用的紧凑日期 `YYYYMMDD`（如 `claude-3-5-sonnet-20241022`，请求别名/短名时上游
+ * 回显完整钉版属正常规范化，不得误判换壳）。紧凑日期限定合法年月范围，不误删任意 8 位编号。
  * 循环必然终止：每次替换只删除末尾一段（字符串严格变短），不再变化即返回。
  */
 function stripRollingSuffixes(model: string): string {
@@ -569,6 +585,7 @@ function stripRollingSuffixes(model: string): string {
   for (;;) {
     const next = key
       .replace(/-\d{4}(?:-\d{2}(?:-\d{2})?)?$/, '')
+      .replace(/-(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$/, '')
       .replace(/-(?:latest|preview|beta|exp|experimental)$/, '');
     if (next === key) return key;
     key = next;
@@ -965,14 +982,26 @@ export async function probeIdentity(ctx: ProbeCtx): Promise<ProbeOutcome> {
   // 与族判定无关的软信号（refusal / 逐字一致 / 格式合规 / 人格注入）：诚实降级分支里也应披露，
   // 不因降级而丢失；文案与下方主流程对应分支保持一致（主流程版本额外压分，降级分支无分可压）。
   // 模板/死板回复告警（主流程与诚实降级分支共用同一口径，文案一致）：
-  // ① 全部非空逐字一致 → 疑似模板特判或缓存（压到 70）；
+  // ① 全部非空逐字一致：若内容明确声明目标模型族（且不混他族）→ 仅 info，不压分；
+  //    若未声明目标族/混入他族 → 仍按模板特判/缓存告警（压到 70）。稳定自述是模型正常行为，
+  //    不能因为「每次都一样」就把真实身份自述降档（本轮修复的旧缺陷）。
   // ② 多数逐字一致（≥3 条且过半，但未覆盖全部）→ 疑似部分缓存/按题分流（压到 85）；
   // ③ 少数逐字一致（≥3 条未过半）→ 仅 info 披露；
   // ④ 近逐字雷同组 ≥3（逐字信号缺席时才查，避免同一现象重复告警）→ 疑似同一固定话术微改写（压到 85）。
+  const identicalAllDeclaresTarget =
+    familyUnion.size > 0 && [...familyUnion].every((family) => familyStats.expectedAliases.has(family));
   const templateWarns = (): Finding[] => {
     const out: Finding[] = [];
     if (nonEmpty.length >= 3 && identicalMaxGroup >= nonEmpty.length) {
-      out.push({ level: 'warn', message: '多次采样回答逐字一致，疑似模板特判或缓存。', evidenceIds: [] });
+      if (identicalAllDeclaresTarget) {
+        out.push({
+          level: 'info',
+          message: `多次采样自述逐字一致，但内容明确声明目标模型族（${[...familyUnion].sort().join(', ')}）：更像稳定自述而非模板特判/缓存，仅披露不降档。`,
+          evidenceIds: [],
+        });
+      } else {
+        out.push({ level: 'warn', message: '多次采样回答逐字一致，疑似模板特判或缓存。', evidenceIds: [] });
+      }
     } else if (identicalMaxGroup >= 3 && identicalMaxGroup >= Math.ceil(nonEmpty.length / 2)) {
       out.push({
         level: 'warn',
@@ -1291,7 +1320,8 @@ export async function probeIdentity(ctx: ProbeCtx): Promise<ProbeOutcome> {
       message: `共采样 ${samples.length} 次自述 + 1 次格式合规探针，全部返回空文本（HTTP 200${allZeroCompletion ? ' 且 completion_tokens=0' : ''}），无法完成身份核验（这是上游端点未产出内容，不是检测程序错误）。`,
       evidenceIds: [],
     });
-    for (const finding of routing.findings) findings.push(finding);
+    // routing.findings 已在上方统一推送（路由一致性/推理类型/重放），此处不得重复推送，
+    // 否则同一条 finding 会在报告里出现两次。
     if (echoFinding !== null) {
       return {
         id: 'identity',

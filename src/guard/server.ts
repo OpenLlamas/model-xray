@@ -6,7 +6,8 @@ import { pipeline } from 'node:stream/promises';
 import { validateUsage } from '../sse.js';
 import type { ModelPrice } from '../gateway/pricing.js';
 import type { Usage, UsageRejection } from '../types.js';
-import type { JournalWriter } from './journal.js';
+import { redactSecrets, redactUrl } from '../redact.js';
+import { isSensitiveFieldName, type JournalWriter } from './journal.js';
 import { sameModelId } from './model-id.js';
 import type { Reconciler } from './reconcile.js';
 import type { ScoreSample } from './scoreboard.js';
@@ -114,8 +115,8 @@ export function validateRequestTarget(raw: string): TargetCheck {
   if (raw.includes('\\')) {
     return fail(400, '请求目标含反斜杠（疑似路径穿越变体）');
   }
-  const queryIndex = raw.indexOf('?');
-  const rawPath = queryIndex === -1 ? raw : raw.slice(0, queryIndex);
+  const endIndex = raw.search(/[?#]/);
+  const rawPath = endIndex === -1 ? raw : raw.slice(0, endIndex);
   let decoded: string;
   try {
     decoded = decodeURIComponent(rawPath);
@@ -159,6 +160,37 @@ export function stripHopHeaders(headers: Record<string, string | string[] | unde
   return out;
 }
 
+const EXTRA_CREDENTIAL_HEADERS = new Set([
+  'x-auth-token',
+  'x-access-token',
+  'x-session-token',
+  'x-auth',
+  'x-token',
+  'x-api-token',
+]);
+
+/**
+ * 剥离 hop-by-hop 与全部入站凭证头（authorization / cookie / 各类 api-key / auth-token），
+ * 防止客户端自带的第三方凭证被透明转发给上游。
+ */
+export function stripInboundCredentialHeaders(headers: Record<string, string | string[] | undefined>): Record<string, string> {
+  const out = stripHopHeaders(headers);
+  for (const name of Object.keys(out)) {
+    const lower = name.toLowerCase();
+    if (lower === 'authorization' || lower === 'host' || lower === 'expect') {
+      delete out[name];
+      continue;
+    }
+    if (isSensitiveFieldName(lower) || EXTRA_CREDENTIAL_HEADERS.has(lower)) delete out[name];
+  }
+  return out;
+}
+
+/** 请求目标回显脱敏：去 userinfo/query/fragment，并抹掉路径中 sk- 形态片段。 */
+export function sanitizeTargetEcho(raw: string): string {
+  return redactUrl(raw).replace(/^(\s*\/\/)[^/@]*@/, '$1');
+}
+
 /**
  * 上游 URL 拼接：请求路径原样拼到 --base-url 的 origin+pathname 之后；若 --base-url 自带路径
  * （如 /v1）且请求路径重复该完整前缀，则去重一次，避免拼出 /v1/v1/...。
@@ -174,14 +206,18 @@ export function stripHopHeaders(headers: Record<string, string | string[] | unde
  */
 export function composeUpstreamUrl(upBaseUrl: string, rawUrl: string): string {
   let parsedBase: URL;
+  const stripFragment = (value: string): string => {
+    const hashIndex = value.indexOf('#');
+    return hashIndex === -1 ? value : value.slice(0, hashIndex);
+  };
   try {
     parsedBase = new URL(upBaseUrl);
   } catch {
-    return `${upBaseUrl.replace(/\/+$/, '')}${rawUrl}`;
+    return `${upBaseUrl.replace(/\/+$/, '')}${stripFragment(rawUrl)}`;
   }
   const basePath = parsedBase.pathname.replace(/\/+$/, '');
   const base = `${parsedBase.origin}${basePath}`;
-  let target = rawUrl;
+  let target = stripFragment(rawUrl);
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(target)) {
     try {
       const absolute = new URL(target);
@@ -254,6 +290,8 @@ interface RequestState {
   bytesUp: number;
   bytesDown: number;
   aborted: boolean;
+  /** 上游响应中途断流/截断（非客户端断连）：不置 aborted，但可用性按失败计入分母 */
+  upstreamInterrupted: boolean;
   status: number;
   /** 上游请求已构造（请求已实际发往上游）；本地 401/403/目标校验拒绝路径恒为 false */
   upstreamSent: boolean;
@@ -275,13 +313,34 @@ export function createGuardServer(options: GuardServerOptions): GuardHandle {
   const onSummary = options.onSummary ?? ((line: string) => console.log(line));
   const onAlert = options.onAlert ?? ((level, message) => console.error(`[guard][${level.toUpperCase()}] ${message}`));
   const timeoutMs = options.upstreamTimeoutMs ?? 300000;
-  const upBase = options.upBaseUrl.replace(/\/+$/, '');
-  const isHttps = upBase.startsWith('https://');
+  // 库级防御：new URL(' https://… ') 会静默去空白，但正则会保留前导空白导致走错 http.request，故先 trim
+  const upBase = options.upBaseUrl.trim().replace(/\/+$/, '');
+  // URL scheme 大小写不敏感（CLI 以 new URL().protocol 校验，'HTTPS://…' 合法）：不能因大写 scheme 或首尾空白走错 http.request
+  const isHttps = /^https:\/\//i.test(upBase);
   const doRequest = isHttps ? httpsRequest : httpRequest;
 
   let seq = 0;
+  const activeResponses = new Set<ServerResponse>();
+  const closeWaiters: Array<() => void> = [];
+
+  function markUpstreamInterrupted(state: RequestState): void {
+    if (state.finalized || state.aborted || state.upstreamInterrupted) return;
+    state.upstreamInterrupted = true;
+    state.errors.push({ code: 'upstream_interrupted', status: state.status });
+  }
 
   const server = createServer((req, res) => {
+    activeResponses.add(res);
+    res.once('close', () => {
+      activeResponses.delete(res);
+      if (activeResponses.size === 0 && closeWaiters.length > 0) {
+        const waiters = closeWaiters.splice(0);
+        // 等本次 close 事件的全部监听器（含 finalize）同步执行完再唤醒 close 等待方
+        queueMicrotask(() => {
+          for (const resolve of waiters) resolve();
+        });
+      }
+    });
     handleRequest(req, res).catch((error: unknown) => {
       // 兜底：绝不让单个请求异常击穿进程
       if (!res.headersSent) {
@@ -315,6 +374,7 @@ export function createGuardServer(options: GuardServerOptions): GuardHandle {
       bytesUp: 0,
       bytesDown: 0,
       aborted: false,
+      upstreamInterrupted: false,
       status: 0,
       upstreamSent: false,
       errors: [],
@@ -324,16 +384,20 @@ export function createGuardServer(options: GuardServerOptions): GuardHandle {
     // 1) 请求目标校验（防 SSRF/穿越）
     const target = validateRequestTarget(req.url ?? '/');
     if (!target.ok || target.path === null) {
-      // 脱敏红线：journal 的 path 字段按约定「已去 query」，拒绝路径同样不得落原始 query（可能含凭证）
-      state.path = (req.url ?? '/').split('?')[0]!.slice(0, 200);
+      // 脱敏红线：journal 的 path 与拒绝回显同样不得落原始 query/fragment/userinfo（可能含凭证）
+      // 且必须抹掉运行期 key（无 sk- 前缀的 MODEL_XRAY_KEY 放在 path 时 redactUrl 认不出），
+      // 与接受分支同口径（见 docs/guard-journal-schema.md 脱敏红线）。
+      const safeTarget = redactSecrets(sanitizeTargetEcho(req.url ?? '/'), [], { runtimeSecrets: [key] });
+      state.path = safeTarget.slice(0, 200);
       state.status = target.status;
       state.errors.push({ code: target.status === 403 ? 'target_forbidden' : 'target_invalid', status: target.status });
-      respondJson(res, target.status, { error: { message: `${target.message}。收到：${truncate(req.url ?? '', 200)}` } });
+      respondJson(res, target.status, { error: { message: `${target.message}。收到：${truncate(safeTarget, 200)}` } });
       req.resume(); // 丢弃残余请求体，避免连接悬挂
       finalize(state);
       return;
     }
-    state.path = target.path;
+    // 已接受路径同样可能把 key 放在 path 段（个别中转如此）：与拒绝回显及 model/finishReason 同口径脱敏后再入状态
+    state.path = redactSecrets(target.path, [], { runtimeSecrets: [key] });
 
     // 2) 本地鉴权：客户端凭证必须与 MODEL_XRAY_KEY 一致
     const authHeader = typeof req.headers['authorization'] === 'string' ? (req.headers['authorization'] as string) : '';
@@ -358,14 +422,11 @@ export function createGuardServer(options: GuardServerOptions): GuardHandle {
     state.deepInspect = deepIntent;
 
     // 4) 构造上游请求：凭证隔离 + hop-by-hop 剥离；深检端点强制 Accept-Encoding: identity（唯一允许的改写）
-    const headers = stripHopHeaders(req.headers);
-    delete headers['authorization'];
-    delete headers['host'];
-    delete headers['expect'];
+    const headers = stripInboundCredentialHeaders(req.headers);
     headers['authorization'] = `Bearer ${key}`;
     if (deepIntent) headers['accept-encoding'] = 'identity';
 
-    const upstreamReq = doRequest(composeUpstreamUrl(options.upBaseUrl, req.url ?? '/'), {
+    const upstreamReq = doRequest(composeUpstreamUrl(upBase, req.url ?? '/'), {
       method: req.method ?? 'GET',
       headers,
     });
@@ -402,7 +463,7 @@ export function createGuardServer(options: GuardServerOptions): GuardHandle {
         if (parsed === null) {
           state.deepInspect = false; // 非 JSON 请求体：跳过深检
         } else {
-          state.modelReq = parsed.model;
+          state.modelReq = boundObservedField(parsed.model, [key]);
           state.stream = parsed.stream;
         }
       }
@@ -415,6 +476,8 @@ export function createGuardServer(options: GuardServerOptions): GuardHandle {
       const contentType = String(upRes.headers['content-type'] ?? '');
       const isSse = ok2xx && deepIntent && contentType.includes('text/event-stream');
       const isJson = ok2xx && deepIntent && contentType.includes('json');
+      // 上游提前中止响应（未收全 Content-Length/块流终止）：同步打标，避免后续 pipeline/res close 顺序不确定误判为客户端断连
+      upRes.on('aborted', () => markUpstreamInterrupted(state));
       if (!ok2xx) state.errors.push({ code: 'http_error', status: state.status });
       if (!isSse && !isJson) state.deepInspect = false;
 
@@ -480,7 +543,7 @@ export function createGuardServer(options: GuardServerOptions): GuardHandle {
                 // 误标兜底①：头标 SSE 但全程无 data: 行 → 整体按 JSON 解析，恢复 usage/model/finish_reason
                 const parsed = parseResponseJson(Buffer.concat(raw).toString('utf8'));
                 if (parsed === null) state.deepInspect = false;
-                else applyParsed(state, parsed.model, parsed.usage, parsed.usageRejected, parsed.finishReason);
+                else applyParsed(state, parsed.model, parsed.usage, parsed.usageRejected, parsed.finishReason, [key]);
               } else {
                 state.deepInspect = false; // 无 data: 行且无兜底材料（空 body / 超限弃料）：诚实降级，勿伪装成已检
               }
@@ -495,7 +558,7 @@ export function createGuardServer(options: GuardServerOptions): GuardHandle {
             jsonChunks = null; // 缓冲已并入 body，提前释放引用
             const parsed = parseResponseJson(body.toString('utf8'));
             if (parsed !== null) {
-              applyParsed(state, parsed.model, parsed.usage, parsed.usageRejected, parsed.finishReason);
+              applyParsed(state, parsed.model, parsed.usage, parsed.usageRejected, parsed.finishReason, [key]);
             } else {
               // 误标兜底②（反向）：头标 json 但 body 实为 SSE data: 行 → 按行扫描恢复
               let applied = 0;
@@ -539,7 +602,9 @@ export function createGuardServer(options: GuardServerOptions): GuardHandle {
 
       // 双端销毁由 pipeline 管理：任一端出错/提前关闭都会销毁对端
       void pipeline(upRes, res).catch(() => {
+        if (!upRes.complete) markUpstreamInterrupted(state);
         upRes.destroy();
+        res.destroy();
       });
     });
 
@@ -551,9 +616,9 @@ export function createGuardServer(options: GuardServerOptions): GuardHandle {
       }
       const isTimeout = state.errors.some((e) => e.code === 'upstream_timeout') || /timeout/i.test(error.message);
       if (res.headersSent) {
-        // 响应已开始后上游断流：客户端收到截断响应，按 aborted 记录，不再改写已发出的状态码
-        state.aborted = true;
-        state.errors.push({ code: 'upstream_interrupted', status: state.status });
+        // 响应已开始后上游断流：客户端收到截断响应，不再改写已发出的状态码；
+        // 属上游不可用而非客户端提前断连（aborted 专指客户端断连），不置 aborted 以便可用性问责
+        markUpstreamInterrupted(state);
         res.destroy();
         finalize(state);
         return;
@@ -578,7 +643,8 @@ export function createGuardServer(options: GuardServerOptions): GuardHandle {
     res.on('close', () => {
       if (state.finalized) return;
       if (!res.writableEnded) {
-        state.aborted = true;
+        // 上游中途断流（upRes aborted 已同步打标）不记为客户端 aborted；其余未正常结束按客户端提前断开记录
+        if (!state.upstreamInterrupted) state.aborted = true;
         upstreamReq.destroy();
       }
       finalize(state);
@@ -622,7 +688,7 @@ export function createGuardServer(options: GuardServerOptions): GuardHandle {
       usage = validated.usage;
       usageRejected = validated.reason;
     }
-    applyParsed(state, model, usage, usageRejected, finishReasonOf(obj));
+    applyParsed(state, model, usage, usageRejected, finishReasonOf(obj), [key]);
   }
 
   function finalize(state: RequestState): void {
@@ -673,10 +739,19 @@ export function createGuardServer(options: GuardServerOptions): GuardHandle {
       }
     }
 
-    if (state.modelReq !== null && options.fingerprint !== null) options.fingerprint.noteModel(state.modelReq);
-    // 对账窗口与评分卡同口径：只收「已实际发往上游」的请求——本地 401/403/目标校验拒绝
-    // 从未触达上游、不可能产生扣费，计入窗口只会虚增 requests/usageMissing、打破空窗静默
-    if (state.upstreamSent) options.reconciler?.recordCompletion(state.usage);
+    if (state.upstreamSent && state.modelReq !== null && options.fingerprint !== null) {
+      // 与 scoreboard.record 同口径：观测回调任何异常只 stderr 一行，绝不打断请求 finalize 管线
+      try {
+        options.fingerprint.noteModel(state.modelReq);
+      } catch (error) {
+        console.error(`[guard] 指纹模型观测失败（不影响转发）：${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    // 对账窗口只收「已实际发往上游」的按 token 计费候选请求——本地 401/403/目标校验拒绝从未触达上游；
+    // GET/HEAD/OPTIONS（如 GET /v1/models）非按 token 计费端点、响应天然无 usage，计入只会虚增 usageMissing
+    // 导致对账长期 skipped；POST /v1/messages 等未深检但可能计费的请求仍保守计入缺失。
+    const nonTokenMethod = state.method === 'GET' || state.method === 'HEAD' || state.method === 'OPTIONS';
+    if (state.upstreamSent && !nonTokenMethod) options.reconciler?.recordCompletion(state.usage);
 
     // 评分卡：仅「已实际发往上游」的请求入窗；必修⑤——record 任何异常只 stderr 一行，绝不打断请求管线
     if (state.upstreamSent && options.scoreboard !== undefined) {
@@ -685,6 +760,7 @@ export function createGuardServer(options: GuardServerOptions): GuardHandle {
           {
             status: state.status,
             aborted: state.aborted,
+            upstreamInterrupted: state.upstreamInterrupted,
             modelReq: state.modelReq,
             modelResp: state.modelResp,
             usage: state.usage,
@@ -729,15 +805,24 @@ export function createGuardServer(options: GuardServerOptions): GuardHandle {
   }
 
   async function close(): Promise<void> {
-    const closed = new Promise<void>((resolve, reject) => {
-      server.close((error) => {
-        if (error !== undefined) reject(error);
-        else resolve();
+    if (server.listening) {
+      const closed = new Promise<void>((resolve, reject) => {
+        server.close((error) => {
+          if (error !== undefined) reject(error);
+          else resolve();
+        });
       });
-    });
-    const force = server as Server & { closeAllConnections?: () => void };
-    force.closeAllConnections?.();
-    await closed;
+      const force = server as Server & { closeAllConnections?: () => void };
+      force.closeAllConnections?.();
+      await closed;
+    }
+    // closeAllConnections 销毁在途 socket 后，res 'close'（触发 finalize/scoreboard.record/journal.append）
+    // 可能晚于 server.close 回调：必须等全部在途响应收尾完成，退出终卡与 journal.flush 才不会漏样本或乱序
+    if (activeResponses.size > 0) {
+      await new Promise<void>((resolve) => {
+        closeWaiters.push(resolve);
+      });
+    }
   }
 
   return { server, listen, close };
@@ -799,8 +884,9 @@ function applyParsed(
   usage: Usage | null,
   usageRejected: UsageRejection | null,
   finishReason: string | null,
+  runtimeSecrets: readonly string[] = [],
 ): void {
-  if (model !== null) state.modelResp = model;
+  if (model !== null) state.modelResp = boundObservedField(model, runtimeSecrets);
   if (usage !== null) {
     state.usage = usage;
     state.usageRejected = null;
@@ -808,7 +894,7 @@ function applyParsed(
     state.usage = null;
     state.usageRejected = usageRejected;
   }
-  if (finishReason !== null) state.finishReason = finishReason;
+  if (finishReason !== null) state.finishReason = boundObservedField(finishReason, runtimeSecrets);
 }
 
 function finishReasonOf(obj: Record<string, unknown>): string | null {
@@ -895,4 +981,23 @@ function respondJson(res: ServerResponse, status: number, payload: unknown): voi
 
 function truncate(text: string, max: number): string {
   return text.length <= max ? text : `${text.slice(0, max)}…`;
+}
+
+/**
+ * 上游可控字符串（model / finish_reason）进入状态、异常文案与 journal 前的长度上限：
+ * 畸形上游可把这两个字段写成 MB 级，逐请求撑爆 journal 与报告。真实模型名远低于 200 字符。
+ */
+const MAX_OBSERVED_FIELD_CHARS = 200;
+
+export function boundObservedField(value: string | null, runtimeSecrets: readonly string[] = []): string | null {
+  if (value === null) return null;
+  // 上游/客户端可控字符串会经告警与摘要直写操作员终端：剥离 C0/C1 控制字符（含 ESC/CSI/OSC），
+  // 否则可注入终端转义序列或伪造日志行（journal 走 JSON.stringify 转义，不受影响）。
+  const sanitized = redactSecrets(value, [], { runtimeSecrets }).replace(/[\u0000-\u001f\u007f-\u009f]/g, '');
+  if (sanitized.length <= MAX_OBSERVED_FIELD_CHARS) return sanitized;
+  let cut = sanitized.slice(0, MAX_OBSERVED_FIELD_CHARS);
+  // 不切断代理对：截断点落在高代理项（U+D800–U+DBFF）上会留下孤立代理项，破坏 Unicode 完整性。
+  const last = cut.charCodeAt(cut.length - 1);
+  if (last >= 0xd800 && last <= 0xdbff) cut = cut.slice(0, -1);
+  return cut;
 }

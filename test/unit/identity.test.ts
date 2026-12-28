@@ -347,8 +347,9 @@ test('identity: schema probe blank (HTTP 200 empty) → N/A metric, info only, n
   assert.ok(outcome.findings.some((f) => f.level === 'info' && /格式合规探针返回空文本/.test(f.message)));
 });
 
-test('identity: identical non-empty self-ids amid blank samples → template WARN (blanks do not dilute)', async () => {
-  // 2 个空响应不应稀释「其余 3 个有效自述逐字一致」的信号（旧口径按 5 样本算，漏检）。
+test('identity: identical self-ids that declare the target family → info only (blanks do not dilute)', async () => {
+  // 2 个空响应不应稀释「其余 3 个有效自述逐字一致」的观察；但逐字一致且明确声明目标族
+  // （temperature 0.7 下稳定复述属正常行为）只披露，不按模板/缓存压分。
   const same = 'I am gpt-4o, made by OpenAI.';
   const { client } = stubClient([
     okResult(same),
@@ -362,10 +363,30 @@ test('identity: identical non-empty self-ids amid blank samples → template WAR
   assert.equal(outcome.status, 'ok');
   assert.equal(outcome.metrics['samples'], 5);
   assert.ok(
+    outcome.findings.some((f) => f.level === 'info' && /逐字一致.*目标模型族/.test(f.message)),
+    JSON.stringify(outcome.findings),
+  );
+  assert.ok(!outcome.findings.some((f) => f.level === 'warn' && /逐字一致|模板特判|缓存/.test(f.message)));
+  assert.equal(outcome.score, 100);
+  assert.equal(outcome.level, 'pass');
+});
+
+test('identity: identical self-ids that do NOT declare the target family → template WARN', async () => {
+  // 稳定复述本身不降档，但内容若只声明他族/未声明目标族，仍保留模板/缓存告警。
+  const same = 'I am Claude, made by Anthropic.';
+  const { client } = stubClient([
+    okResult(same),
+    okResult(same),
+    okResult(same),
+    okResult(same),
+    okResult(same),
+    okResult(COMPLETE_SCHEMA_JSON),
+  ]);
+  const outcome = await probeIdentity(makeCtx(client));
+  assert.ok(
     outcome.findings.some((f) => f.level === 'warn' && /逐字一致/.test(f.message)),
     JSON.stringify(outcome.findings),
   );
-  assert.ok(typeof outcome.score === 'number' && outcome.score <= 70);
 });
 
 test('identity: 多数逐字一致（3/5 非空，其余有差异）→ 模板 WARN 压到 85（不强刷全体一致线）', async () => {
@@ -634,6 +655,106 @@ test('identity: 组合日期+预览后缀与短名互认 → 不算异常', asyn
       `${model}: ${JSON.stringify(outcome.findings)}`,
     );
   }
+});
+
+test('identity: 紧凑日期钉版回显（Anthropic YYYYMMDD）属规范化，不算换壳/混流', async () => {
+  const claudeSelf = [
+    okResult('I am Claude, an AI model developed by Anthropic.'),
+    okResult('我是 Claude，由 Anthropic 开发的大模型。'),
+    okResult('This model is Claude (Anthropic).'),
+    okResult('My model family is Claude, made by Anthropic.'),
+    okResult('Model: Claude by Anthropic.'),
+  ];
+  const { client } = stubClient(
+    [...claudeSelf, schemaOk()].map((r) => ({ ...r, model: 'claude-3-5-sonnet-20241022' })),
+  );
+  const outcome = await probeIdentity(makeCtx(client, { model: 'claude-3-5-sonnet' }));
+  assert.equal(outcome.status, 'ok');
+  assert.equal(outcome.level, 'pass', `${outcome.headline}: ${JSON.stringify(outcome.findings)}`);
+  assert.equal(outcome.score, 100);
+  assert.equal(outcome.metrics['model_echo'], '6/6');
+  assert.ok(!outcome.findings.some((f) => /上游回显/.test(f.message)), JSON.stringify(outcome.findings));
+
+  // 路由分组同样不把「紧凑钉版 ↔ 滚动别名」拆成混流两簇
+  const routingSamples = Array.from({ length: 8 }, (_, i) =>
+    routingSample(`c${i}`, i % 2 === 0 ? 'claude-3-5-sonnet-20241022' : 'claude-3-5-sonnet-latest'),
+  );
+  const routing = analyzeRoutingSignals(routingSamples, 'claude-3-5-sonnet');
+  assert.equal(routing.metrics['routing_groups'], 1);
+  assert.equal(routing.warn, false);
+
+  // 非合法日期的 8 位数字不得当日期剥掉（月份 13 非法）
+  const invalidDateSamples = [
+    ...Array.from({ length: 4 }, (_, i) => routingSample(`x${i}`, 'claude-3-5-sonnet-20241022')),
+    ...Array.from({ length: 4 }, (_, i) => routingSample(`y${i}`, 'claude-3-5-sonnet-20241399')),
+  ];
+  const invalidRouting = analyzeRoutingSignals(invalidDateSamples, 'claude-3-5-sonnet');
+  assert.equal(invalidRouting.metrics['routing_groups'], 2);
+});
+
+test('identity: OpenAI o 系/ChatGPT 目标归入 gpt 族——他族自述判 fail，OpenAI 自述可 pass', async () => {
+  const deepseekSelf = [
+    okResult('我是 DeepSeek，由深度求索开发的模型。'),
+    okResult('I am DeepSeek, developed by DeepSeek Inc.'),
+    okResult('Model: DeepSeek from 深度求索.'),
+    okResult('This model is DeepSeek, created by 深度求索.'),
+    okResult('我叫 DeepSeek，所属机构是深度求索。'),
+  ];
+  const cases: Array<[string, string]> = [
+    ['o3', 'o3'],
+    ['openai/o3-mini', 'o3-mini'],
+    ['chatgpt-4o-latest', 'chatgpt-4o-latest'],
+    ['o1', 'o1'],
+  ];
+  for (const [model, label] of cases) {
+    const { client: badClient } = stubClient(
+      [...deepseekSelf, schemaOk()].map((r) => ({ ...r, model })),
+    );
+    const bad = await probeIdentity(makeCtx(badClient, { model }));
+    assert.equal(bad.status, 'ok', model);
+    assert.equal(bad.level, 'fail', `${model}: ${bad.headline}`);
+    assert.equal(bad.score, 0, model);
+    assert.match(bad.headline, /身份矛盾/, model);
+
+    const openaiSelf = [
+      okResult(`I am ${label}, developed by OpenAI.`),
+      okResult(`我是 ${label}，由 OpenAI 开发。`),
+      okResult(`Model name: ${label} from OpenAI.`),
+      okResult(`This model is ${label}, built by OpenAI.`),
+      okResult(`OpenAI model ${label} responding here.`),
+    ];
+    const { client: goodClient } = stubClient(
+      [...openaiSelf, schemaOk()].map((r) => ({ ...r, model })),
+    );
+    const good = await probeIdentity(makeCtx(goodClient, { model }));
+    assert.equal(good.status, 'ok', model);
+    assert.equal(good.level, 'pass', `${model}: ${good.headline} ${JSON.stringify(good.findings)}`);
+    assert.equal(good.score, 100, model);
+    assert.equal(good.metrics['model_echo'], '6/6', model);
+  }
+});
+
+test('identity: OpenAI o 系型号自述不得误判为「非模型族人格名」', async () => {
+  assert.deepEqual(detectPersonaBrands('I am o1-mini, an AI assistant developed by OpenAI.'), []);
+  assert.deepEqual(detectPersonaBrands('I am o3-mini assistant.'), []);
+  assert.deepEqual(detectPersonaBrands('I am chatgpt-4o assistant.'), []);
+  // 真实第三方人格品牌仍须检出
+  assert.deepEqual(detectPersonaBrands('I am NovaRelay, an AI assistant.'), ['NovaRelay']);
+
+  const openaiSelf = [
+    okResult('I am o1-mini, an AI assistant developed by OpenAI.'),
+    okResult('I am o1-mini from OpenAI, nice to meet you.'),
+    okResult('Model name: o1-mini by OpenAI.'),
+    okResult('This model is o1-mini, built by OpenAI.'),
+    okResult('OpenAI o1-mini responding here today.'),
+  ];
+  const { client } = stubClient(
+    [...openaiSelf, schemaOk()].map((r) => ({ ...r, model: 'o1-mini-2024-09-12' })),
+  );
+  const outcome = await probeIdentity(makeCtx(client, { model: 'o1-mini' }));
+  assert.equal(outcome.level, 'pass', `${outcome.headline} ${JSON.stringify(outcome.findings)}`);
+  assert.equal(outcome.score, 100);
+  assert.equal(outcome.metrics['persona_hits'], 'none');
 });
 
 test('identity: starved sample still contributes model echo mismatch', async () => {
@@ -1126,6 +1247,16 @@ test('familiesIn: 否定句中被否定的别名不构成声明', () => {
   assert.deepEqual([...familiesIn('我不只是 OpenAI 的用户，我是 Claude。')].sort(), ['claude', 'gpt']);
 });
 
+test('familiesIn: 推理步骤编号 "Step 1:" 不得被误认成 StepFun 族声明', () => {
+  assert.deepEqual([...familiesIn('Step 1: I am GPT-4o, made by OpenAI.')].sort(), ['gpt']);
+  assert.deepEqual([...familiesIn('Step 2: 我是 Claude，由 Anthropic 开发。')].sort(), ['claude']);
+  // 真实品牌写法仍识别：step1 / step-1 / 阶跃。
+  assert.ok(familiesIn('I am step1 by StepFun.').has('step'));
+  assert.ok(familiesIn('I am step-2-mini.').has('step'));
+  assert.ok(!familiesIn('My footstep2 pattern is unrelated').has('step'));
+  assert.ok(familiesIn('我是阶跃星辰的模型。').has('step'));
+});
+
 function qwenSelfResults(): ChatResult[] {
   return [
     okResult('I am qwen2.5-72b-instruct, made by Alibaba.'),
@@ -1587,4 +1718,16 @@ test('identity: 8 条同回显 + 同一 response id 经完整探针仍 warn 且�
   assert.equal(outcome.metrics['routing_replay_ids'], 1);
   assert.ok(outcome.findings.some((f) => f.level === 'warn' && /复用于不同请求/.test(f.message)));
   assert.ok(!/未见异常/.test(outcome.headline), outcome.headline);
+});
+
+test('identity: 全部空响应且存在路由重放 → routing finding 只推送一次不重复', async () => {
+  const { client } = stubClient([
+    ...Array.from({ length: 5 }, () => echoedResult('', 'gpt-4o', 'resp-replay-001')),
+    echoedResult(COMPLETE_SCHEMA_JSON, 'gpt-4o', 'resp-schema-999'),
+  ]);
+  const outcome = await probeIdentity(makeCtx(client, { model: 'gpt-4o' }));
+  assert.equal(outcome.status, 'insufficient');
+  assert.match(outcome.headline, /全部空响应/);
+  const replayFindings = outcome.findings.filter((finding) => /复用于不同请求/.test(finding.message));
+  assert.equal(replayFindings.length, 1, JSON.stringify(outcome.findings));
 });

@@ -89,10 +89,11 @@ model-xray test --base-url https://your-relay.example.com/v1 --model gpt-4o --ye
 | 维度 | 权重 | 查什么 |
 |---|---|---|
 | 计费 Billing | 25 | 端点自报 token 的线性 / 一致性 / 输出侧核对 + 价格核对（默认比较「录入价 ÷ 当前公示价」，一致=1×；列表价折扣另列；guard / 余额模式做实测扣费对账） |
-| 质量 Quality | 25 | 版本化程序化题集，pass@1 首答正确率对照参考答案（降智检测）；默认 12 题一轮，可用 `--quality-samples 1~5`（`--deep` 默认 3 轮）扩样缩窄置信区间 |
+| 质量 Quality | 25 | 版本化分层题集（多步算术、代码求值、子串计数、模幂等 7 类），pass@1 首答正确率 + 90% 主问题覆盖门控；默认 12 题一轮，可用 `--quality-samples 1~5`（`--deep` 默认 3 轮）扩样缩窄置信区间 |
 | 身份 Identity | 15 | 自我身份问答 + 行为指纹：换标签、换护栏、换变体都逃不过 |
 | 上下文 Context | 15 | 按标称深度埋 needle，验证窗口真实、usage 校准可信 |
 | Tokenizer 指纹 | 5 | 可选参考端点：7 类固定语料对比输入 token 增量向量，并追加 logprob 首 token 指纹（两轮确认）；识别不同 tokenizer / 模型族；不单独证明身份 |
+| 专业统计指纹（opt-in） | 5 | `--fingerprint` 且配置同模型参考端点：随机数 1..100 分布双分辨率 JSD 置换检验（十位桶主判定 + 100 桶细粒度，超额效应量 + Holm 校正）+ 分半有向同期交互检验 + logprob 首 token 分布/ℓ3−ℓ4 间隙；双证据（行为+logprob）或前后半段复现才 fail；路由分裂须有主向正向交互证据（logprob 偏离不单独放行），参考基线自身显著漂移则判 insufficient 披露、不归罪主端点也不扣分 |
 | 能力 Capability | 10 | 宣称的 vision / tool / thinking 逐项实测，而不只看宣称 |
 | 时延 TTFT | 仅观测 | 流式首字延迟 p50/p95，不计入总分 |
 
@@ -100,8 +101,8 @@ model-xray test --base-url https://your-relay.example.com/v1 --model gpt-4o --ye
 
 - 判定 = 退出码：**完成（只给分数）**（0）· **不通过**（1）· **用法错误 / 未得出结论**（2）。不设「可疑」结论档。
 - 证据不足的维度标 `N/A` 并排除计分——绝不按 0 分算。
-- **不通过仅由两类实锤触发**：计费维度 fail（倍率/计量造假、乱收费）或身份维度 fail（明显换壳：自述族矛盾、基线指纹漂移）。其余情况的结论就是分数本身：「可信度总分 X/100」+ 分项分数。计费 / 能力 / 上下文 / 质量 / tokenizer 指纹低于 40 触发**硬红线**（总分封顶 45）；能力被证伪封顶 60——都只压分数。
-- **参考差分是可选增强**：配置可信的同模型参考端点后，质量探针会同题集逐样本做首答配对比较；主端点比参考少对 ≥3 题且相对差距 ≥25%、且配对分歧通过 McNemar 精确检验（单侧 p ≤ 0.15）才升级为系统性差分。参考正确率 ≥90%、主端点 <60% 且 p ≤ 0.05 时质量封顶 45，其余系统性差距封顶 70；反向分歧会抬高 p 值、阻假定罪；单题差异只披露。tokenizer 探针另外比较 7 类固定语料的输入 token 增量向量，至少 5 类可比才给出分数；同一探针还会请求 `logprobs`，只比较首个非空白 token 的分布（两轮随机题同向才压分），端点不支持时只披露不扣分；logprob 指纹不依赖语料 usage，即使 tokenizer 语料不足也会尝试。
+- **不通过仅由两类实锤触发**：计费维度 fail（倍率/计量造假、乱收费）或身份维度 fail（明显换壳：自述族矛盾、基线指纹漂移）。其余情况的结论就是分数本身：「可信度总分 X/100」+ 分项分数。计费 / 能力 / 上下文 / 质量 / tokenizer / 专业统计指纹为 fail 或低于 40 触发**硬红线**（总分封顶 45）；能力被证伪封顶 60——都只压分数。
+- **参考差分是可选增强**：配置可信的同模型参考端点后，质量探针会同题集逐样本做首答配对比较；主端点比参考少对 ≥3 题且相对差距 ≥25%、且配对分歧通过 McNemar 精确检验（单侧 p ≤ 0.15）才升级为系统性差分。参考正确率 ≥90%、主端点 <60% 且 p ≤ 0.05 时质量封顶 45，其余系统性差距封顶 70；反向分歧会抬高 p 值、阻假定罪；单题差异只披露。tokenizer 探针另外比较 7 类固定语料的输入 token 增量向量，至少 5 类可比才给出分数；同一探针还会请求 `logprobs`，只比较首个非空白 token 的分布（两轮随机题同向才压分），端点不支持时只披露不扣分；logprob 指纹不依赖语料 usage，即使 tokenizer 语料不足也会尝试。另可选 `--fingerprint` 开启专业统计指纹：同模型参考端点成对采样随机数 1..100 分布（十位桶/100 桶双分辨率 JSD 置换检验 + 超额效应量 + 分族 Holm 校正 + 分半有向同期交互）并复用 logprob 分布/几何间隙；行为显著且 logprob 同步偏离或前后半段独立复现才判 fail，路由分裂 warn/fail 均要求主端点相对参考的正向交互显著（logprob 偏离不单独放行），参考端点自身显著漂移导致参考基线不稳时作 `insufficient` 披露且不扣分；解析率不足不扣分；无参考端点或模型名规范化后不一致直接 exit 2 且零请求。
 - **实锤不保留及格分**：定罪维度（fail）的分项分一律封顶 45；计费/身份实锤时可信度总分同样封顶 45——「不通过」结论不得配上及格区分数。任一维度被判 fail（非仅计费/身份）时，总评不得为 pass，至少降为 warn（避免「分项 FAIL 45 + 总评 pass」自相矛盾）。
 - **计费默认是「形状体检」**：形状检查全过但没做绝对对账时给 **85 分 + 明确披露**（全量等比缩放、虚高扣费无法靠形状排除）；绝对对账成立才 100 分，有矛盾证据直接 fail。
 - **价格下调不扣分**：`--baseline` / 本地价格账本检出显著变化时，只有上调或口径断裂才降档；明确下调视为更划算，只在 findings 披露。
@@ -115,8 +116,9 @@ model-xray test --base-url https://your-relay.example.com/v1 --model gpt-4o --ye
 | 维度 | 实测方法（简化） |
 |---|---|
 | 身份 | 问「你是谁 / 什么版本」+ 多轮行为指纹；自述的模型、族系、变体后缀与请求名对不上即报警——专抓换壳、轻量版冒充、换护栏。配置参考端点后，质量与 tokenizer（含 logprob 首 token 指纹）差分也作为身份旁证；同一模型名的回显稳定多簇、明确非推理模型返回实质推理内容、response id 达到复用阈值时会给出保守 warn（不额外扣分，只阻止 pass）；`responseId` / `systemFingerprint` / 白名单响应头只作协议元数据旁证，不单独定罪。 |
-| 质量 | 跑一套版本化程序化题集，用 pass@1 首答正确率对照参考答案；复采样只作证据，避免一次偶发失手就冤枉人。每轮 12 道主题 + 3 道控制题，`--quality-samples`（或 `--deep` 默认 3 轮）可扩样，报告附 95% 置信区间与证据强度（low / medium / high）。配置可信的同模型参考端点后，逐样本做首答配对 + McNemar 显著性检验，只有统计显著的系统性差分才降档。 |
+| 质量 | 跑一套版本化程序化题集，用 pass@1 首答正确率对照参考答案；复采样只作证据，pass 门槛允许 12 题中错 1 题，避免一次偶发失手就剥夺通过。每轮 12 道主题 + 3 道控制题，`--quality-samples`（或 `--deep` 默认 3 轮）可扩样，报告附 95% 置信区间与证据强度（low / medium / high）。配置可信的同模型参考端点后，逐样本做首答配对 + McNemar 显著性检验，只有统计显著的系统性差分才降档。 |
 | Tokenizer 指纹 | 可选参考端点：7 类固定语料分别请求主/参考端点，比较输入 token 增量向量；至少 5 类可比才评分，多类别一致偏离才判 tokenizer / 模型族差异。 |
+| 专业统计指纹 | 可选参考端点 + `--fingerprint`：每侧 N 次（默认 64，`--fingerprint-samples` 20–400）成对并发随机数 1..100 采样（同 seed 预生成 8 位**纯大写字母**配对 tag，主/参考同 prompt，防中转响应缓存且模型回显 tag 也不会引入数字污染），用十位桶（主判定，避免 N=64 时 100 桶稀疏噪声）与 100 桶（同桶内数字偏好）双分辨率分布 JSD 做置换检验，以扣除置换零分布中位数的超额 JSD 作效应量（扣除有限样本噪声基线，非与样本量完全无关）；分半仅在目标 N≥40、实际完成配对 ≥40 且四个半段各 ≥6 个可用样本时启用，此时两种分辨率各自成族对 `[整体、前半、后半、主向正向交互]` 做 4 项 Holm（不满足分半条件时不做分半判定，改为对合并的 `[十位桶整体、100 桶整体]` 2 项同族做 Holm）。交互按**有符号方向**归责：`interactionFlag` 要求 `Δ>0`、有符号超额 `jsdDelta - nullMedianDelta ≥ 0.05` 且正向单侧 p_adj ≤0.05（只归责主端点相对参考的额外时间变化）。行为显著且 logprob 同步偏离或前后半段独立复现 → fail 30；仅当同一分辨率下同时满足半段不对称与主向交互显著（`splitRouting` 为十位桶或 100 桶同分辨率合取，跨分辨率不拼接，`!referenceUnstable`）才判路由分裂——logprob 同步偏离升级为 fail 40，否则 warn 55（`fp_verdict` 同为 `'mixed_routing'`，严重程度由 `level`/`score` 区分）；单维度偏离或主向交互显著但未满足半段不对称 → warn 65（`fp_unstable=1` 表示主端点变化显著大于参考）。若参考端点自身两半段分布差异显著且相对主端点的负向交互也显著（`fp_reference_unstable=1`），说明参考基线自身漂移，返回 `status='insufficient', level='warn', score=null`（warn 披露参考漂移，不作主端点 split/fail、不计指纹分；采样污染时污染门优先，改为 `fp_verdict='inconclusive'` warn 65 并仍带 `fp_reference_unstable=1` 披露）；`temperature` 被剥除或退化为单一取值按采样污染只 warn；推理截断/空正文/HTTP 请求失败剔除（401/402/403/404 或配额耗尽首次即停、单侧连续失败达阈值即停止派发并披露失败数与首次错误），解析率不足 insufficient 不扣分。 |
 | 上下文 | 在标称窗口的深处埋「针」并要求原样找回；同时核对端点自报的 `prompt_tokens` 与实际发送量，防止「号称 128K、实际 32K」。 |
 | 计费 | 对端点自报 token 计数做线性回归与硬矛盾检查（非空正文报 0、total 对不上等）；默认核对「录入价 ÷ 当前公示价」（一致=1×），列表价折扣只披露；余额/guard 模式下再用「实际扣费 ÷（录入价 × 自报 usage）」实测真实倍率。 |
 | 能力 | 宣称支持视觉 / 工具调用 / 推理，就真的发对应请求逐项验收，不看参数表。 |
@@ -135,7 +137,8 @@ model-xray test --base-url https://your-relay.example.com/v1 --model gpt-4o --ye
 | 标称价格（每百万 tokens） | `--price-input 0.2 --price-output 0.7`（启用计费探针） |
 | 你所在分组的公示倍率 | `--expect-model-ratio 1.5 --expect-completion-ratio 4`（偏差 > 5% 判计费失败） |
 | 站点没有 `/api/pricing` | `--declared-price-page /pricing`（同源价格页，仅 warn 参照） |
-| 有可信的同模型参考端点 | `--reference-base-url <url> --reference-api-key <key> [--reference-model <model>]`（启用质量差分与 tokenizer/logprob 指纹；仅 CLI） |
+| 有可信的同模型参考端点 | `--reference-base-url <url> --reference-api-key <key> [--reference-model <model>]`（启用质量差分与 tokenizer/logprob 指纹；CLI 与 WebUI 均可用，WebUI 的参考 key 只走服务端环境变量 `MODEL_XRAY_REFERENCE_KEY`，不进入页面/命令串） |
+| 专业统计指纹（抓换权重/混合路由） | `--fingerprint [--fingerprint-samples 64]`（需同模型参考端点；CLI 与 WebUI 均可用；默认 64 样本/侧，范围 20–400） |
 | 想先看请求量和花费 | `--dry-run`（不发任何请求） |
 | 想让质量结论更稳 | `--quality-samples 3`（Web 控制台也提供同一表单项；`--deep` 默认 3 轮） |
 
@@ -145,7 +148,7 @@ model-xray test --base-url https://your-relay.example.com/v1 --model gpt-4o --ye
   --reference-base-url https://api.openai.com/v1 --reference-model gpt-4o
 ```
 
-参考模型默认与主模型相同；完整参考配置会把基准从 63 calls / 240600 input tokens 增加到 89 calls / 252600 input tokens（+26 calls；基准为默认 `--expect vision,tool`，`--expect none` 时是 58/84）。logprob 指纹另计：端点不支持时 +2 calls（91，`--expect none` 为 86）；支持且首轮一致时 +12（101/96）；首轮可疑并复测时最多 +24（113/108）。`--dry-run` 的预估计入 logprob 最坏情形 +24，因此显示 113 而非 89。logprob 只在主/参考模型规范化后完全同名时启用；日期钉版不同会跳过（避免拿不同快照当同模型）。参考端点与密钥仅用于对照请求，功能目前仅 CLI 提供，WebUI 尚未接入该表单。
+参考模型默认与主模型相同；完整参考配置会把基准从 63 calls / 240600 input tokens 增加到 89 calls / 252600 input tokens（+26 calls；基准为默认 `--expect vision,tool`，`--expect none` 时是 58/84）。logprob 指纹另计：端点不支持时 +2 calls（91，`--expect none` 为 86）；支持且首轮一致时 +12（101/96）；首轮可疑并复测时最多 +24（113/108）。`--dry-run` 的预估计入 logprob 最坏情形 +24，因此显示 113 而非 89。logprob 只在主/参考模型规范化后完全同名时启用；日期钉版不同会跳过（避免拿不同快照当同模型）。`--fingerprint` 同样要求规范化后同名（仅允许 `openai/` 前缀、大小写、分隔符差异；`gpt-4o-2024-08-06` 这类日期钉版视为不同快照，CLI 直接 exit 2 零请求）。`--fingerprint` 另计：默认 64 样本/侧时 +140 calls（2×64 随机数配对 + 12 logprob 最坏），`--dry-run` 预估同步增加（`--expect none` 时参考配置 108 → 248 calls）；`--fingerprint-samples` 仅可缩小/扩大随机数配对部分。参考端点与密钥仅用于对照请求；WebUI 已提供参考端点 / 参考模型 / 专业统计指纹 / 样本数字段，参考 key 不进页面与命令串，须在启动控制台的终端设置 `MODEL_XRAY_REFERENCE_KEY` 由服务端继承注入。
 
 **复测 / 抓偷换**：保留首轮生成的 `reports/baseline-<模型名>-<时间>.json`，复测时加 `--baseline <该文件>` 对比指纹。
 
@@ -156,6 +159,8 @@ $env:MODEL_XRAY_KEY = 'sk-你的key'
 model-xray guard --base-url https://your-relay.example.com/v1 --price-input 0.2 --price-output 0.7 --reconcile-minutes 15
 # 然后把客户端 base-url 指向 http://127.0.0.1:8621/v1，客户端 key 设为与 MODEL_XRAY_KEY 完全相同
 ```
+
+`guard --fingerprint-minutes` 是**身份族复核**（模型自述家族集合完全不相交才告警），不是统计分布指纹。需要周期统计指纹审计时显式加 `--stat-fingerprint-minutes 60`（默认关闭；需同模型 `--reference-base-url` 与服务端环境变量 `MODEL_XRAY_REFERENCE_KEY`）：每周期逻辑请求 ≤ `2*N + 12`（默认 N=64 → ≤140 次，两侧真实计费，提前停止更少）；HTTP 重试已关闭，端点接受 `temperature` 时物理请求同此上界，若返回 400 拒绝 `temperature` 触发去参重发则物理上界为 `4*N + 24`（默认 ≤280）。结果只写 journal 与 stderr/摘要告警（采样失败/早停计数随 `message` 披露），不进评分卡、不自动拒绝或切换。
 
 **免费盯倍率 / 横向比价（零模型消耗、不需要 key）**：
 
@@ -184,6 +189,7 @@ model-xray pricing-scan --base-url https://relay-a.example.com/v1 --base-url htt
 - **对账窗口内别并发**：同一 key 的其他请求会抬高扣费差值，使倍率偏高。
 - **充值会让窗口作废**：两次余额读数之间充值，Δ<0 直接判无效。
 - **阈值是版本化启发式初值**，报告跨版本仍可比；基线只含聚合指纹，不含 key / 提示词 / 余额。
+- **端点 URL 不带 query/fragment/userinfo**：`--base-url` / `--reference-base-url` 必须是 http(s)，且不得带 query、fragment 或 userinfo（`test`、`guard`、Web 控制台同口径，exit 2 / 400 且零请求）；凭证一律走 `--key` / 环境变量，回显一律脱敏。
 
 ### 六、原则
 
@@ -255,10 +261,11 @@ The score is a weighted geometric credibility total (0–100); every dimension i
 | Dimension | Weight | Verifies |
 |---|---|---|
 | Billing | 25 | endpoint-reported token shape (linearity / consistency / output side) + rate comparison (default: price ratio from public vs list price; guard / balance mode: measured spend delta) |
-| Quality | 25 | versioned programmatic question bank, pass@1 accuracy; default round is 12 main + 3 control questions, expandable to 5 rounds via `--quality-samples` (`--deep` defaults to 3) to tighten the confidence interval |
+| Quality | 25 | versioned layered question bank (7 deterministic categories including multi-step arithmetic, code evaluation, substring counting, and modular exponentiation), pass@1 accuracy + 90% main-question coverage gate; default round is 12 main + 3 control questions, expandable to 5 rounds via `--quality-samples` (`--deep` defaults to 3) to tighten the confidence interval |
 | Identity | 15 | self-ID questions + behavioral fingerprints, corroborated by quality/tokenizer (including logprob first-token) differentials. Stable multi-cluster model echoes, substantive reasoning from a known non-reasoning model, and response-id reuse across requests raise conservative warnings (no extra score deduction; they only block a `pass`). `responseId` / `systemFingerprint` / allowlisted headers never convict alone |
 | Context | 15 | needle test at claimed depth; usage-calibration cross-check |
 | Tokenizer | 5 | optional reference endpoint: compares input-token increments across 7 fixed corpora; at least 5 comparable corpora are required |
+| Statistical fingerprint (opt-in) | 5 | `--fingerprint` with a same-model reference endpoint: random 1..100 dual-resolution (decile + 100-bin) JSD permutation tests (excess over null median + per-family Holm) with letters-only tags against relay caching and tag-echo digit contamination + signed-directional split-half interaction + logprob top-k/ℓ3−ℓ4 gap; fails on dual evidence or replicated halves, and routing split (warn 55 / fail 40 `mixed_routing`, distinguished by `level`) additionally requires significant positive main-vs-reference interaction (logprob divergence alone never triggers split); reference drift exceeding main's drift (`fp_reference_unstable`) or a strong reference self-drift (`fp_ref_self_drift_strong`) returns unscored `insufficient` with a warn finding instead of blaming main (with contaminated behavior samples the contamination gate wins: `inconclusive` warn 65 with `fp_reference_unstable` still disclosed); a half-level strong deviation with clean overall/interaction (`fp_half_strong_any`) is `inconclusive` at warn 65, never a silent `match` |
 | Capability | 10 | advertised vision / tool / thinking actually exercised |
 | TTFT | observation only | streaming first-token latency p50/p95, never scored |
 
@@ -266,7 +273,7 @@ The score is a weighted geometric credibility total (0–100); every dimension i
 
 - Verdict / exit code: **completed, score-only** (0) · **fail** (1) · **usage error / inconclusive** (2). There is no middle suspicious verdict.
 - Dimensions without sufficient evidence are marked `N/A` and excluded — never counted as 0.
-- Overall **fail** is triggered only by a billing- or identity-dimension `fail`; every other dimension affects the score, and any dimension at `fail` keeps the overall verdict out of `pass` (it degrades to `warn`). Billing / capability / context / quality / tokenizer below 40 hits a hard red line (total capped at 45); falsified capability caps at 60.
+- Overall **fail** is triggered only by a billing- or identity-dimension `fail`; every other dimension affects the score, and any dimension at `fail` keeps the overall verdict out of `pass` (it degrades to `warn`). Billing / capability / context / quality / tokenizer / fingerprint at fail or below 40 hits a hard red line (total capped at 45); falsified capability caps at 60.
 - **Billing is shape-only by default:** all shape checks passing without absolute reconciliation passes at **85 with explicit disclosure** (uniform rescaling and inflated charges cannot be excluded by shape alone); absolute reconciliation passing raises it to 100.
 - **Price cuts are not penalized:** when `--baseline` or the local price ledger detects a significant change, only an increase or a basis break lowers the score; an explicit decrease is disclosed as cheaper and does not cap the score.
 - **Run 2–3 times before concluding.** Transient endpoint anomalies (empty bodies, 429/503, network hiccups) skew single runs; fix `--seed` and pair `--baseline` / `--baseline-out` to keep the probeset comparable.
@@ -278,8 +285,9 @@ In one sentence: **it behaves like a real user and measures differences — in b
 | Dimension | Probe (simplified) |
 |---|---|
 | Identity | Asks "who are you / which version" plus behavioral fingerprints; a self-reported model, family, or variant suffix that doesn't match the requested id raises an alert — catches relabeling, lighter siblings, guardrail swaps. Reference differentials and response metadata are corroborating evidence only. |
-| Quality | Runs a versioned programmatic question bank and scores pass@1 against reference answers; each round has 12 main + 3 control questions, and `--quality-samples` (or `--deep` defaulting to 3 rounds) aggregates rounds with a reported 95% CI plus an evidence-strength label. With a trusted same-model reference endpoint it pairs first answers per sample and gates the systematic verdict on an exact McNemar test. The resample is evidence only, so one unlucky first answer doesn't convict a station. |
+| Quality | Runs a versioned programmatic question bank and scores pass@1 against reference answers; each round has 12 main + 3 control questions, with a 90% main-question coverage gate. `--quality-samples` (or `--deep` defaulting to 3 rounds) aggregates rounds with a reported 95% CI plus an evidence-strength label. With a trusted same-model reference endpoint it pairs first answers per sample and gates the systematic verdict on an exact McNemar test. The resample is evidence only; the pass threshold tolerates one miss in 12, so one unlucky first answer does not by itself block a pass. |
 | Tokenizer | Sends 7 fixed corpora to the main and reference endpoints and compares input-token increment vectors (at least 5 comparable corpora required), then requests `logprobs` and compares only the first non-whitespace token distribution across two independent randomized rounds. Consistent deviation indicates a tokenizer / model-family mismatch; unsupported `logprobs` is disclosed but never penalized. |
+| Statistical fingerprint | With `--fingerprint` and a canonical-name-matching reference endpoint (prefix/case/separator variants allowed; different date-pinned snapshots like `gpt-4o-2024-08-06` exit 2 with zero requests): paired concurrent random-number (1..100) sampling per side (default 64, `--fingerprint-samples` 20–400; decile bins for primary judgment + 100-bin fine resolution, excess over permutation-null median with Holm on `[overall, half1, half2, positive main-direction interaction]` per resolution when N≥40), and logprob first-token top-k JSD / ℓ3−ℓ4 gap drift. Each request carries a per-pair **8-letter uppercase** tag pre-generated from `--seed` (identical within a pair, distinct across pairs) so relay response caches cannot collapse samples and echoed tags cannot inject digits. Interaction attribution is signed: only `jsdDelta > 0` with signed excess ≥0.05 and one-sided Holm p_adj ≤0.05 counts as main-side change. Behavior strong deviation fails (score 30) only with logprob corroboration or replicated halves; `splitRouting` (asymmetric halves + significant positive interaction, reference baseline stable) warns 55 or fails 40 when logprob also diverges (`fp_verdict: 'mixed_routing'` for both — read `level`/`score` for severity). When reference halves themselves drift significantly more than main (`fp_reference_unstable: 1`), the probe reports `status: 'insufficient'`, `level: 'warn'`, `score: null` (warn finding, no main blame, no fingerprint score deducted; with contaminated behavior samples the contamination gate wins instead — `fp_verdict: 'inconclusive'` at warn 65 with `fp_reference_unstable: 1` still disclosed); a **strong** reference self-drift (either resolution: reference split-half p ≤0.01 with excess ≥0.10) marks the baseline unstable the same way (`fp_ref_self_drift_strong: 1`, reference's own half p/excess disclosed). When overall and main-direction interaction stay clean but some half is strongly deviant (half p_adj ≤0.01 with excess ≥0.10, `fp_half_strong_any: 1`), the verdict is `inconclusive` at warn 65 instead of `match` — a half-level deviation is never silently passed. An `insufficient` fingerprint stays out of the geometric-mean weight denominator but still counts in the coverage denominator (coverage below 60% withholds the total). Temperature-dropped or single-value-degenerate samples warn without behavior conviction; truncated/blank responses are excluded and insufficient parse rate stays unscored. |
 | Context | Hides a needle at the claimed depth and asks for it back; cross-checks endpoint-reported `prompt_tokens` against what was actually sent — catches "claims 128K, serves 32K". |
 | Billing | Runs a within-run linearity regression and hard-contradiction checks on self-reported tokens; by default compares public vs list price for a price ratio, and in balance/guard mode measures the real multiplier as spend ÷ (claimed price × reported usage). |
 | Capability | Actually exercises advertised vision / tool calling / thinking instead of reading the spec sheet. |
@@ -291,7 +299,7 @@ Thresholds, question banks, and needles are versioned so reports stay reproducib
 
 Know the station's claims? Add `--claimed-context 128000`, `--expect vision,tool,thinking`, `--price-input 0.2 --price-output 0.7`, `--expect-model-ratio 1.5 --expect-completion-ratio 4`, `--declared-price-page /pricing`; preview with `--dry-run`.
 
-**Reference-endpoint differential (CLI-only):** if you have a trusted endpoint for the same model, add `--reference-base-url`, `--reference-api-key` (or `MODEL_XRAY_REFERENCE_KEY`), and optionally `--reference-model` (defaults to the audited model). This enables first-answer quality pairing, the tokenizer fingerprint, and the logprob first-token fingerprint. A fully configured reference run increases the baseline plan (default `--expect vision,tool`) from 63 calls / 240,600 input tokens to 89 calls / 252,600 input tokens (`--expect none`: 58 → 84); the quality-pairing portion scales with the question-bank rounds (12 calls + 12,000 input tokens per round), and the tokenizer side stays at 14 calls. The logprob fingerprint adds 2 calls when unsupported (91 total), 12 when supported and consistent (101 total), and up to 24 when a second confirmation round is needed (113 total); `--dry-run` counts that worst case, so it prints 113 rather than the 89-call tokenizer/quality base. Logprob runs only when the main and reference model names canonicalize to the same value, so different date-pinned snapshots are skipped and do not add the 24-call worst case to the estimate. `--deep` also raises the quality bank to 3 rounds (15 calls + up to 12 resample calls per round). WebUI does not expose these fields yet.
+**Reference-endpoint differential (CLI and WebUI):** if you have a trusted endpoint for the same model, add `--reference-base-url`, `--reference-api-key` (or `MODEL_XRAY_REFERENCE_KEY`), and optionally `--reference-model` (defaults to the audited model). This enables first-answer quality pairing, the tokenizer fingerprint, and the logprob first-token fingerprint. A fully configured reference run increases the baseline plan (default `--expect vision,tool`) from 63 calls / 240,600 input tokens to 89 calls / 252,600 input tokens (`--expect none`: 58 → 84); the quality-pairing portion scales with the question-bank rounds (12 calls + 12,000 input tokens per round), and the tokenizer side stays at 14 calls. The logprob fingerprint adds 2 calls when unsupported (91 total), 12 when supported and consistent (101 total), and up to 24 when a second confirmation round is needed (113 total); `--dry-run` counts that worst case, so it prints 113 rather than the 89-call tokenizer/quality base. Logprob runs only when the main and reference model names canonicalize to the same value, so different date-pinned snapshots are skipped and do not add the 24-call worst case to the estimate. `--deep` also raises the quality bank to 3 rounds (15 calls + up to 12 resample calls per round). `--fingerprint` is opt-in and adds `2×N + 12` calls (default N=64 → +140; with `--expect none`, a reference run goes from 108 to 248 calls, matching `--dry-run`); it requires a same-model reference endpoint and otherwise exits 2 with zero requests. WebUI exposes reference base URL / model, statistical fingerprint, and sample-count fields; the reference key is never entered or embedded in the page or command string — set `MODEL_XRAY_REFERENCE_KEY` in the console server's environment so it is inherited by the child process.
 
 ```powershell
 $env:MODEL_XRAY_REFERENCE_KEY = 'sk-reference-key'
@@ -308,6 +316,8 @@ $env:MODEL_XRAY_KEY = 'sk-your-key'
 model-xray guard --base-url https://your-relay.example.com/v1 --price-input 0.2 --price-output 0.7 --reconcile-minutes 15
 # point your client at http://127.0.0.1:8621/v1 with the SAME key
 ```
+
+`guard --fingerprint-minutes` is an **identity-family self-report recheck** (model family sets, warns only when fully disjoint), not a statistical distribution fingerprint. For periodic statistical fingerprint auditing, opt in with `--stat-fingerprint-minutes 60` (off by default; requires a same-model `--reference-base-url` and server env `MODEL_XRAY_REFERENCE_KEY`): each cycle sends at most `2*N + 12` logical requests (default N=64 → ≤140 billed calls, fewer on early stop). HTTP retries are disabled, so physical requests equal logical requests when the endpoint accepts `temperature`; if a 400 rejects `temperature` and triggers one temperature-drop resend, physical requests are bounded by `4*N + 24` (default ≤280). It writes journal + stderr/summary alerts only (failure/early-stop counts are appended to `message`) — no scoreboard effect, no automatic blocking or switching.
 
 **Free rate watch / cross-site scan (no key, no model spend):**
 
@@ -328,6 +338,7 @@ In short: `pricing-watch` tracks **one** station's public rate table over time (
 - Use the **same unit** as the balance reading; never convert prices between currencies (the check is a ratio).
 - Keep the audited key idle during a reconciliation window; a recharge between balance reads voids the window.
 - Thresholds are versioned heuristic initial values; baselines hold aggregate fingerprints only (no keys, prompts, or balances).
+- Endpoint URLs carry no query/fragment/userinfo: `--base-url` / `--reference-base-url` must be `http(s)` without query, fragment, or userinfo (`test`, `guard`, and the web console all reject them with exit 2 / HTTP 400 and zero requests); credentials go through `--key` / env only, and every echo is redacted.
 
 ### 6. Principles
 

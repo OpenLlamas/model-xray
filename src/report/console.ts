@@ -1,7 +1,7 @@
 import type { AuditReport, EvidenceRecord, ProbeOutcome } from '../types.js';
 import { statusTag, verdictLabel } from '../scoring.js';
 import { colorize } from '../color.js';
-import { collectAnomalies } from './summary.js';
+import { collectAnomalies, formatEvidenceRefs } from './summary.js';
 import { billingSummaryRows } from './markdown.js';
 
 export interface ConsoleRenderOptions {
@@ -144,7 +144,7 @@ export function renderConsole(report: AuditReport, opts?: ConsoleRenderOptions):
     lines.push('  未发现异常');
   } else {
     for (const a of anomalies) {
-      const refs = a.evidenceIds.length > 0 ? ` (${a.evidenceIds.join(', ')})` : '';
+      const refs = a.evidenceIds.length > 0 ? ` (${formatEvidenceRefs(a.evidenceIds)})` : '';
       lines.push(`  ${colorize(`[${a.level.toUpperCase()}]`, a.level, color)} ${a.probe}: ${stripControl(a.message)}${refs}`);
     }
   }
@@ -166,7 +166,7 @@ export function renderConsole(report: AuditReport, opts?: ConsoleRenderOptions):
         : colorize(`可信度总分 ${report.total}/100 — ${verdict}`, report.overall, color),
     );
   }
-  for (const note of report.notes) lines.push(`· ${note}`);
+  for (const note of report.notes) lines.push(`· ${stripControl(note)}`);
   lines.push('');
   lines.push(`fail/warn 项证据见报告；共 ${report.evidence.length} 条原始记录。`);
   return lines.join('\n');

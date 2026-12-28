@@ -8,7 +8,43 @@ import { renderMarkdown } from '../../src/report/markdown.js';
 import { renderHtml } from '../../src/report/html.js';
 import { renderConsole } from '../../src/report/console.js';
 import { createEvidenceRecorder, recordCall } from '../../src/evidence.js';
+import { collectAnomalies, formatEvidenceRefs } from '../../src/report/summary.js';
 import type { AuditReport, ChatResult, ProbeOutcome, ScoreEntry } from '../../src/types.js';
+
+test('人读报告证据引用超过 12 条截断并给总数，JSON 与 collectAnomalies 保留全量', () => {
+  const manyIds = Array.from({ length: 140 }, (_, i) => `ev-${String(i + 1).padStart(3, '0')}`);
+  assert.equal(formatEvidenceRefs([]), '');
+  assert.equal(formatEvidenceRefs(['ev-1', 'ev-2']), 'ev-1, ev-2');
+  assert.ok(formatEvidenceRefs(manyIds).includes('共 140 条'));
+
+  const report = sampleReport('plain');
+  report.outcomes = [
+    {
+      id: 'fingerprint',
+      status: 'ok',
+      score: 30,
+      level: 'fail',
+      headline: '统计指纹不一致',
+      findings: [{ level: 'fail', message: '分布偏离', evidenceIds: manyIds }],
+      metrics: {},
+    },
+  ];
+  report.scores = [
+    { id: 'fingerprint', weight: 5, score: 30, level: 'fail', headline: '统计指纹不一致', status: 'ok' },
+  ];
+  report.evidence = [];
+
+  const md = renderMarkdown(report);
+  const html = renderHtml(report);
+  const con = renderConsole(report);
+  for (const out of [md, html, con]) {
+    assert.ok(out.includes('ev-012'), '前 12 个证据 ID 应展示');
+    assert.ok(!out.includes('ev-013'), '第 13 个证据 ID 不应直接拼出');
+    assert.ok(out.includes('共 140 条'));
+  }
+  assert.equal(collectAnomalies(report)[0]?.evidenceIds.length, 140);
+  assert.ok(renderJson(report).includes('ev-140'), 'JSON 报告必须保留完整证据 ID');
+});
 
 function sampleReport(textPreview: string): AuditReport {
   return {
@@ -63,6 +99,7 @@ function sampleReport(textPreview: string): AuditReport {
           model: null,
           textPreview,
           textChars: textPreview.length,
+          reasoningChars: 0,
           usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 },
           usageRejected: null,
           attempts: 1,
@@ -88,6 +125,48 @@ test('html escapes model output and metadata (no raw script tags)', () => {
   assert.ok(html.includes('&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;'));
   assert.ok(!html.includes('gpt-4o<script>'));
   assert.ok(html.includes('&quot;'));
+});
+
+test('fingerprint fp_* 指标：HTML/Markdown 必须转义、null 指标不渲染、JSON 保留原文', () => {
+  const report = sampleReport('plain');
+  report.outcomes = [
+    {
+      id: 'fingerprint',
+      status: 'ok',
+      score: 65,
+      level: 'warn',
+      headline: '统计指纹存在半段级显著偏离<script>alert(1)</script>',
+      findings: [{ level: 'warn', message: '半段级显著偏离 | 管道<script>alert(2)</script>', evidenceIds: [] }],
+      metrics: {
+        fp_verdict: 'inconclusive',
+        fp_half_strong_any: 1,
+        fp_split_p_reference_coarse: null,
+        fp_note: '<script>alert(3)</script>|pipe',
+      },
+    },
+  ];
+  report.scores = [
+    { id: 'fingerprint', weight: 5, score: 65, level: 'warn', headline: '统计指纹存在半段级显著偏离', status: 'ok' },
+  ];
+  report.evidence = [];
+
+  const html = renderHtml(report);
+  const md = renderMarkdown(report);
+  const json = renderJson(report);
+
+  assert.ok(!html.includes('<script>alert(1)</script>'), 'headline 里的脚本必须转义');
+  assert.ok(!html.includes('<script>alert(2)</script>'), 'finding 里的脚本必须转义');
+  assert.ok(!html.includes('<script>alert(3)</script>'), 'metric 值里的脚本必须转义');
+  assert.ok(html.includes('&lt;script&gt;alert(3)&lt;/script&gt;'));
+  assert.ok(html.includes('fp_verdict'));
+  assert.ok(!html.includes('fp_split_p_reference_coarse'), 'null 指标不渲染');
+
+  assert.ok(md.includes('fp_note'));
+  assert.ok(md.includes('\\|pipe'), `markdown 表格单元格里的管道必须转义：${md}`);
+  assert.ok(!md.includes('fp_split_p_reference_coarse'), 'null 指标不渲染');
+
+  assert.ok(json.includes('fp_split_p_reference_coarse'), 'JSON 报告保留 null 指标原文');
+  assert.ok(json.includes('<script>alert(3)</script>'), 'JSON 报告不转义（机器消费方自担）');
 });
 
 test('recordCall：长请求保留尾部摘要（按 code point 截断），短请求为空', () => {
@@ -125,6 +204,38 @@ test('recordCall：长请求保留尾部摘要（按 code point 截断），短�
     result,
   });
   assert.equal(short.request.lastUserTailPreview, '');
+});
+
+test('recordCall：reasoningChars 记录推理正文字符数；JSON 报告显式登记该字段', () => {
+  const recorder = createEvidenceRecorder();
+  const result: ChatResult = {
+    ok: true,
+    status: 200,
+    finishReason: 'stop',
+    model: null,
+    text: '',
+    reasoning: '推理正文',
+    usage: null,
+    usageRejected: null,
+    attempts: 1,
+    toolCalls: [],
+    ttftMs: null,
+    durationMs: 1,
+    error: null,
+    raw: '',
+  };
+  const record = recordCall(recorder, {
+    probe: 'identity',
+    label: 'reasoning-only',
+    request: { model: 'm', stream: false, messages: [{ content: 'hi' }] },
+    result,
+  });
+  assert.equal(record.response.textChars, 0);
+  assert.equal(record.response.reasoningChars, 4);
+  const report = sampleReport('plain');
+  report.evidence = [record];
+  const json = renderJson(report);
+  assert.ok(json.includes('"reasoningChars": 4'), json);
 });
 
 test('长请求：HTML/Markdown 保留结尾摘要，且同样转义', () => {
@@ -468,6 +579,43 @@ test('console/markdown：C0/C1 控制字符（终端转义注入）在渲染边�
   assert.ok(!md.includes('\u001b') && !md.includes('\u0007') && !md.includes('\u0002'), 'Markdown 报告同样剥离控制符');
   // 正文内容保留（只剥控制字节；残留的 "[31m" 是惰性文本，无 ESC 前缀不会被终端解释）
   assert.ok(md.includes('被注入[31m红色'), JSON.stringify(md.slice(md.indexOf('被注入') - 20, md.indexOf('被注入') + 20)));
+});
+
+test('console：report.notes（上游 model 回显等不可信来源）同样剥离 C0/C1 控制字符', () => {
+  const report = {
+    ...reportWith([failScore], [identityFailOutcome]),
+    // 模拟上游 model 字段回显经 identity model_echo_values → runner notes 进入终端
+    notes: ['响应 model 回显异常：gpt-4o\u001b]52;c;c2VjcmV0\u0007\r\n末尾\u0002'],
+  };
+  const out = renderConsole(report, { color: false });
+  assert.ok(!out.includes('\u001b') && !out.includes('\u0007') && !out.includes('\u0002') && !out.includes('\r'));
+  assert.ok(out.includes('· 响应 model 回显异常：gpt-4o]52;c;c2VjcmV0  末尾'), JSON.stringify(out));
+});
+
+test('html：渲染边界同样剥离 C0/C1 控制字符，且保留 \\t 与 \\n（不破坏 <pre> 预览排版）', () => {
+  const dirtyOutcome: ProbeOutcome = {
+    id: 'identity',
+    status: 'ok',
+    score: 40,
+    level: 'fail',
+    headline: '被注入\u001b[31m红色\u0007',
+    findings: [{ level: 'fail', message: '消息\u0002带控制符\u009b31m', evidenceIds: [] }],
+    // 指标值与说明段同属上游可控通道；\t 必须保留、\r\n 归一为单个 \n
+    metrics: { model_echo_values: 'a\tb\u001b]52;c;c2VjcmV0\u0007' },
+  };
+  const report = {
+    ...reportWith([failScore], [dirtyOutcome]),
+    notes: ['响应 model 回显异常：gpt-4o\u001b]52;c;c2VjcmV0\u0007\r\n末尾\u0002'],
+  };
+  const html = renderHtml(report);
+  assert.ok(!html.includes('\u001b'), 'HTML 不得残留 ESC（终端转义序列头）');
+  assert.ok(!html.includes('\u0007') && !html.includes('\u0002') && !html.includes('\u009b'), 'HTML 不得残留 C0/C1 控制符');
+  assert.ok(!html.includes('\r'), 'CR 须归一为 LF');
+  assert.ok(html.includes('被注入[31m红色'), '正文保留（惰性文本无 ESC 前缀不会被终端解释）');
+  assert.ok(html.includes('a\tb'), '制表符须保留以维持 <pre> 排版');
+  assert.ok(html.includes('c2VjcmV0\n末尾'), '换行须保留（\\r\\n 归一为单个 \\n，不得塌成空格）');
+  // 转义能力不得回退
+  assert.ok(!html.includes('<script>'), 'HTML 转义仍生效');
 });
 
 // ---------------------------------------------------------------------------

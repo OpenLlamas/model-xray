@@ -2,6 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, type Server } from 'node:http';
 import { createClient } from '../../src/client.js';
+import { createEvidenceRecorder, recordCall } from '../../src/evidence.js';
+import { extractFirstTokenLogprob } from '../../src/probes/logprob.js';
 import type { RequestProgressEvent } from '../../src/types.js';
 
 function listen(server: Server): Promise<string> {
@@ -913,6 +915,606 @@ test('client: 200 error 载荷失败路径保留已采集的响应头', async ()
     assert.equal(result.ok, false);
     assert.match(result.error ?? '', /insufficient quota/);
     assert.equal(result.responseHeaders?.['x-request-id'], 'err-rid-9');
+  } finally {
+    server.close();
+  }
+});
+
+test('client stream: 多 chunk 的 logprobs 按顺序拼接（整对象覆盖会丢掉首 token）', async () => {
+  const server = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(
+      `data: ${JSON.stringify({
+        choices: [
+          {
+            index: 0,
+            delta: { content: 'He' },
+            finish_reason: null,
+            logprobs: { content: [{ token: 'He', logprob: -0.1, top_logprobs: [{ token: 'He', logprob: -0.1 }] }] },
+          },
+        ],
+      })}\n\n`,
+    );
+    res.write(
+      `data: ${JSON.stringify({
+        choices: [
+          {
+            index: 0,
+            delta: { content: 'llo' },
+            finish_reason: 'stop',
+            logprobs: { content: [{ token: 'llo', logprob: -0.2, top_logprobs: [{ token: 'llo', logprob: -0.2 }] }] },
+          },
+        ],
+      })}\n\n`,
+    );
+    res.write('data: [DONE]\n\n');
+    res.end();
+  });
+  const baseUrl = await listen(server);
+  try {
+    const client = createClient({ baseUrl, apiKey: 'k', timeoutMs: 5000, retries: 0 });
+    const result = await client.chat({
+      model: 'm',
+      messages: [{ role: 'user', content: 'hi' }],
+      stream: true,
+      logprobs: true,
+      top_logprobs: 5,
+    });
+    assert.equal(result.ok, true);
+    const content = (result.logprobs as { content?: Array<{ token: string }> } | null)?.content ?? [];
+    assert.deepEqual(
+      content.map((entry) => entry.token),
+      ['He', 'llo'],
+      '两个 chunk 的 token 必须都保留（旧实现只剩最后一个 chunk）',
+    );
+    const first = extractFirstTokenLogprob(result.logprobs);
+    assert.equal(first.position?.token, 'He', '首个非空白 token 必须是流式首 chunk 的 token');
+  } finally {
+    server.close();
+  }
+});
+
+test('client: 错误体与原始响应体回显的凭据（sk-/Bearer/JSON 凭据字段/运行期 key）必须脱敏', async () => {
+  const apiKey = 'CUSTOMKEY-123456';
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk: Buffer) => {
+      body += chunk.toString();
+    });
+    req.on('end', () => {
+      const model = (JSON.parse(body) as { model?: string }).model;
+      if (model === 'fail') {
+        res.writeHead(401, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: { message: `invalid api key: sk-abcdef123456 (authorization: Bearer abcdef1234567890) for ${apiKey}` },
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          model,
+          choices: [{ index: 0, message: { content: 'ok' }, finish_reason: 'stop' }],
+          echo: { api_key: apiKey, note: 'sk-abcdef123456' },
+        }),
+      );
+    });
+  });
+  const baseUrl = await listen(server);
+  try {
+    const client = createClient({ baseUrl, apiKey, timeoutMs: 5000, retries: 0 });
+    const failed = await client.chat({ model: 'fail', messages: [{ role: 'user', content: 'hi' }] });
+    assert.equal(failed.ok, false);
+    assert.equal(failed.status, 401);
+    const error = failed.error ?? '';
+    assert.ok(!error.includes('sk-abcdef123456'), error);
+    assert.ok(!error.includes('abcdef1234567890'), error);
+    assert.ok(!error.includes(apiKey), error);
+    assert.match(error, /sk-\*\*\*/);
+    assert.match(error, /Bearer \[redacted\]/);
+
+    const ok = await client.chat({ model: 'pass', messages: [{ role: 'user', content: 'hi' }] });
+    assert.equal(ok.ok, true);
+    assert.ok(!ok.raw.includes(apiKey), ok.raw);
+    assert.ok(!ok.raw.includes('sk-abcdef123456'), ok.raw);
+    assert.match(ok.raw, /"api_key":"\[redacted\]"/);
+  } finally {
+    server.close();
+  }
+});
+
+test('client: 运行期短 key（<8 字符）被上游回显时同样不得留在 error/raw', async () => {
+  const apiKey = 'k9';
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk: Buffer) => {
+      body += chunk.toString();
+    });
+    req.on('end', () => {
+      const model = (JSON.parse(body) as { model?: string }).model;
+      if (model === 'fail') {
+        res.writeHead(401, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: `invalid api key: ${apiKey}` } }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ model, choices: [{ index: 0, message: { content: 'ok' }, finish_reason: 'stop' }], echo: { api_key: apiKey } }));
+    });
+  });
+  const baseUrl = await listen(server);
+  try {
+    const client = createClient({ baseUrl, apiKey, timeoutMs: 5000, retries: 0 });
+    const failed = await client.chat({ model: 'fail', messages: [{ role: 'user', content: 'hi' }] });
+    assert.equal(failed.ok, false);
+    const error = failed.error ?? '';
+    assert.ok(!error.includes(`key: ${apiKey}`), `短 key 不得留在 error：${error}`);
+    assert.match(error, /invalid api key: \[redacted\]/);
+
+    const ok = await client.chat({ model: 'pass', messages: [{ role: 'user', content: 'hi' }] });
+    assert.equal(ok.ok, true);
+    assert.ok(!ok.raw.includes(`"${apiKey}"`), `短 key 不得留在 raw：${ok.raw}`);
+    assert.match(ok.raw, /"api_key":"\[redacted\]"/);
+  } finally {
+    server.close();
+  }
+});
+
+test('client: SSE logprobs 合并有界——上游单 chunk 塞超多条目时只保留前 64 条且不整份展开', async () => {
+  const server = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    const chunk = (token: string, index: number) =>
+      `data: ${JSON.stringify({
+        choices: [
+          {
+            index: 0,
+            delta: { content: token },
+            finish_reason: index === 1 ? 'stop' : null,
+            logprobs: {
+              content: Array.from({ length: 500 }, (_, offset) => ({
+                token: `${token}${offset}`,
+                logprob: -0.1,
+                top_logprobs: [{ token: `${token}${offset}`, logprob: -0.1 }],
+              })),
+            },
+          },
+        ],
+      })}\n\n`;
+    res.write(chunk('He', 0));
+    res.write(chunk('llo', 1));
+    res.write('data: [DONE]\n\n');
+    res.end();
+  });
+  const baseUrl = await listen(server);
+  try {
+    const client = createClient({ baseUrl, apiKey: 'k', timeoutMs: 5000, retries: 0 });
+    const result = await client.chat({
+      model: 'm',
+      messages: [{ role: 'user', content: 'hi' }],
+      stream: true,
+      logprobs: true,
+      top_logprobs: 5,
+    });
+    assert.equal(result.ok, true);
+    const content = (result.logprobs as { content?: Array<{ token: string }> } | null)?.content ?? [];
+    assert.equal(content.length, 64, '合并结果必须受上限约束');
+    assert.equal(content[0]?.token, 'He0', '截断后仍须保留首个 chunk 的首 token');
+    const first = extractFirstTokenLogprob(result.logprobs);
+    assert.equal(first.position?.token, 'He0');
+  } finally {
+    server.close();
+  }
+});
+
+test('client: 单个/首个 SSE chunk 的 logprobs 超限时同样必须有界（不得因 previous 为空而原样透传）', async () => {
+  const server = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(
+      `data: ${JSON.stringify({
+        choices: [
+          {
+            index: 0,
+            delta: { content: 'He' },
+            finish_reason: 'stop',
+            logprobs: {
+              content: Array.from({ length: 500 }, (_, offset) => ({
+                token: `He${offset}`,
+                logprob: -0.1,
+                top_logprobs: [{ token: `He${offset}`, logprob: -0.1 }],
+              })),
+            },
+          },
+        ],
+      })}\n\n`,
+    );
+    res.write('data: [DONE]\n\n');
+    res.end();
+  });
+  const baseUrl = await listen(server);
+  try {
+    const client = createClient({ baseUrl, apiKey: 'k', timeoutMs: 5000, retries: 0 });
+    const result = await client.chat({
+      model: 'm',
+      messages: [{ role: 'user', content: 'hi' }],
+      stream: true,
+      logprobs: true,
+      top_logprobs: 5,
+    });
+    assert.equal(result.ok, true);
+    const content = (result.logprobs as { content?: Array<{ token: string }> } | null)?.content ?? [];
+    assert.equal(content.length, 64, '单 chunk 也必须受 64 条上限约束');
+    assert.equal(content[0]?.token, 'He0', '首 token 必须保留');
+    assert.equal(extractFirstTokenLogprob(result.logprobs).position?.token, 'He0');
+  } finally {
+    server.close();
+  }
+});
+
+test('evidence: 超限/不可序列化的 logprobs 载荷降级为占位对象，rawChars 按 code point 计数', () => {
+  const recorder = createEvidenceRecorder();
+  const baseResult = {
+    ok: true,
+    status: 200,
+    finishReason: 'stop',
+    model: 'm',
+    responseHeaders: {},
+    text: 'ok',
+    reasoning: null,
+    usage: null,
+    usageRejected: null,
+    attempts: 1,
+    toolCalls: [],
+    ttftMs: null,
+    durationMs: 1,
+    error: null,
+    raw: 'a😀b',
+  };
+  const request = { model: 'm', stream: true, messages: [{ role: 'user', content: 'hi' }] };
+
+  const big = {
+    content: Array.from({ length: 400 }, (_, index) => ({
+      token: `token-${index}`,
+      logprob: -0.1,
+      top_logprobs: [{ token: `token-${index}`, logprob: -0.1 }],
+    })),
+  };
+  const oversized = recordCall(recorder, { probe: 'tokenizer', label: 'logprob', request, result: { ...baseResult, logprobs: big } });
+  const stored = oversized.response.logprobs as { __truncated?: boolean; jsonPreview?: string };
+  assert.equal(stored.__truncated, true, '超限载荷不得整份进入证据');
+  assert.ok((stored.jsonPreview ?? '').length <= 8193, `预览长度应受上限约束：${(stored.jsonPreview ?? '').length}`);
+  assert.equal(oversized.response.rawChars, 3, 'a + 😀（代理对）+ b = 3 个 code point');
+
+  const circular: Record<string, unknown> = {};
+  circular['self'] = circular;
+  const unserializable = recordCall(recorder, {
+    probe: 'tokenizer',
+    label: 'logprob',
+    request,
+    result: { ...baseResult, logprobs: circular },
+  });
+  assert.deepEqual(unserializable.response.logprobs, { __truncated: true, reason: 'unserializable' });
+
+  const small = { content: [{ token: 'He', logprob: -0.1, top_logprobs: [{ token: 'He', logprob: -0.1 }] }] };
+  const normal = recordCall(recorder, { probe: 'tokenizer', label: 'logprob', request, result: { ...baseResult, logprobs: small } });
+  assert.deepEqual(normal.response.logprobs, small, '正常载荷必须原样保留');
+});
+
+test('client: 畸形 JSON 200（null / choices 非对象 / 顶层数组）→ 保留 HTTP 200、invalid JSON 错误与 raw 原文', async () => {
+  const bodies: Record<string, string> = {
+    null: 'null',
+    choice: '{"choices":[1]}',
+    array: '[]',
+  };
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk: Buffer) => {
+      body += chunk.toString();
+    });
+    req.on('end', () => {
+      const model = (JSON.parse(body) as { model?: string }).model ?? 'null';
+      res.writeHead(200, { 'content-type': 'application/json', 'x-request-id': 'rid-malformed' });
+      res.end(bodies[model] ?? 'null');
+    });
+  });
+  const baseUrl = await listen(server);
+  try {
+    const client = createClient({ baseUrl, apiKey: 'k', timeoutMs: 5000, retries: 0 });
+    for (const [model, body] of Object.entries(bodies)) {
+      const result = await client.chat({ model, messages: [{ role: 'user', content: 'hi' }] });
+      assert.equal(result.ok, false, `${model} 不得被当成成功响应`);
+      assert.equal(result.status, 200, `${model} 必须保留上游 HTTP 状态`);
+      assert.match(result.error ?? '', /^invalid JSON response:/, `${model} 应报 invalid JSON：${result.error}`);
+      assert.equal(result.raw, body, `${model} 的 raw 原文必须保留供复核`);
+      assert.equal(result.responseHeaders?.['x-request-id'], 'rid-malformed');
+    }
+  } finally {
+    server.close();
+  }
+});
+
+test('client: 上游可控元数据与响应头回显凭据时在结果边界脱敏', async () => {
+  const apiKey = 'CUSTOMKEY-123456';
+  const server = createServer((_req, res) => {
+    res.writeHead(200, {
+      'content-type': 'application/json',
+      'x-request-id': `req-sk-abcdef123456-${apiKey}`,
+      'openai-version': `ver-${apiKey}`,
+    });
+    res.end(
+      JSON.stringify({
+        model: `model-${apiKey}`,
+        id: 'chatcmpl-sk-abcdef123456',
+        system_fingerprint: `fp-${apiKey}`,
+        choices: [
+          {
+            index: 0,
+            message: { role: 'assistant', content: 'ok' },
+            finish_reason: `stop-${apiKey}`,
+          },
+        ],
+      }),
+    );
+  });
+  const baseUrl = await listen(server);
+  try {
+    const client = createClient({ baseUrl, apiKey, timeoutMs: 5000, retries: 0 });
+    const result = await client.chat({ model: 'm', messages: [{ role: 'user', content: 'hi' }] });
+    assert.equal(result.ok, true);
+    assert.equal(result.text, 'ok', '正文语义不得被元数据脱敏影响');
+    assert.equal(result.model, 'model-[redacted]');
+    assert.equal(result.responseId, 'chatcmpl-sk-***');
+    assert.equal(result.systemFingerprint, 'fp-[redacted]');
+    assert.equal(result.finishReason, 'stop-[redacted]');
+    assert.equal(result.responseHeaders?.['x-request-id'], 'req-sk-***[redacted]');
+    assert.equal(result.responseHeaders?.['openai-version'], 'ver-[redacted]');
+    assert.ok(!result.raw.includes(apiKey), `raw 不得保留运行期 key：${result.raw}`);
+    assert.ok(!result.raw.includes('sk-abcdef123456'), `raw 不得保留 sk- 形态 key：${result.raw}`);
+  } finally {
+    server.close();
+  }
+});
+
+test('client: 不发生实际重试时不得设置 contaminatingRetry（500 预算 0 / retryBudget 0 / 空正文 retries 0）', async () => {
+  let calls = 0;
+  const server = createServer((req, res) => {
+    calls += 1;
+    let body = '';
+    req.on('data', (chunk: Buffer) => {
+      body += chunk.toString();
+    });
+    req.on('end', () => {
+      const model = (JSON.parse(body) as { model?: string }).model;
+      if (model === 'empty') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ model: 'm', choices: [{ index: 0, message: { role: 'assistant', content: '' }, finish_reason: 'stop' }] }));
+        return;
+      }
+      res.writeHead(500, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'transient 500' } }));
+    });
+  });
+  const baseUrl = await listen(server);
+  try {
+    const noRetryBudget = createClient({ baseUrl, apiKey: 'k', timeoutMs: 5000, retries: 0, httpRetries: 0 });
+    const first = await noRetryBudget.chat({ model: 'fail', messages: [{ role: 'user', content: 'hi' }] });
+    assert.equal(first.ok, false);
+    assert.equal(first.status, 500);
+    assert.equal(first.contaminatingRetry, false, '未重试的 500 不应标为计费污染');
+    assert.equal(calls, 1);
+
+    const zeroBudget = createClient({ baseUrl, apiKey: 'k', timeoutMs: 5000, retries: 0, httpRetries: 2, retryBudget: 0 });
+    const second = await zeroBudget.chat({ model: 'fail', messages: [{ role: 'user', content: 'hi' }] });
+    assert.equal(second.ok, false);
+    assert.equal(second.contaminatingRetry, false, '运行级预算为 0 未重试时不应标为污染');
+    assert.equal(calls, 2, '不得实际发起第二次请求');
+
+    const noEmptyRetry = createClient({ baseUrl, apiKey: 'k', timeoutMs: 5000, retries: 0 });
+    const third = await noEmptyRetry.chat({ model: 'empty', messages: [{ role: 'user', content: 'hi' }] });
+    assert.equal(third.ok, true);
+    assert.equal(third.text, '');
+    assert.equal(third.attempts, 1);
+    assert.equal(third.contaminatingRetry, false, '空正文未重试时不应标为污染');
+    assert.equal(calls, 3, '空正文 retries=0 时不得重试');
+  } finally {
+    server.close();
+  }
+});
+
+test('client json: message.tool_calls 含非对象元素时跳过畸形项并保留合法工具调用', async () => {
+  const server = createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        model: 'm',
+        choices: [
+          {
+            index: 0,
+            message: {
+              content: 'pong',
+              tool_calls: [
+                null,
+                { id: 'c1', type: 'function', function: { name: 'echo_nonce', arguments: '{"nonce":"A"}' } },
+              ],
+            },
+            finish_reason: 'tool_calls',
+          },
+        ],
+      }),
+    );
+  });
+  const baseUrl = await listen(server);
+  try {
+    const client = createClient({ baseUrl, apiKey: 'k', timeoutMs: 5000, retries: 0 });
+    const result = await client.chat({ model: 'm', messages: [{ role: 'user', content: 'hi' }], stream: false });
+    assert.equal(result.ok, true, result.error ?? '');
+    assert.equal(result.toolCalls.length, 1);
+    assert.equal(result.toolCalls[0]?.id, 'c1');
+    assert.equal(result.toolCalls[0]?.function.name, 'echo_nonce');
+  } finally {
+    server.close();
+  }
+});
+
+test('client: SSE 帧含 error 时恒判失败并保留 partial 正文（readStream 与 parseSseBody 同口径）', async () => {
+  for (const contentType of ['text/event-stream', 'application/json']) {
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': contentType });
+      res.end(
+        `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'partial answer' }, finish_reason: null }] })}\n\n` +
+          `data: ${JSON.stringify({ error: { message: 'upstream timeout after partial stream' } })}\n\n` +
+          'data: [DONE]\n\n',
+      );
+    });
+    const baseUrl = await listen(server);
+    try {
+      const client = createClient({ baseUrl, apiKey: 'k', timeoutMs: 5000, retries: 0 });
+      const result = await client.chat({ model: 'm', messages: [{ role: 'user', content: 'hi' }], stream: false });
+      assert.equal(result.ok, false, contentType);
+      assert.equal(result.status, 200, contentType);
+      assert.match(String(result.error), /upstream error payload/, contentType);
+      assert.ok(result.text.includes('partial answer'), `${contentType}: ${result.text}`);
+    } finally {
+      server.close();
+    }
+  }
+});
+
+test('client: 纯内容 SSE 帧（无 error）仍成功返回正文（无回归）', async () => {
+  for (const contentType of ['text/event-stream', 'application/json']) {
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': contentType });
+      res.end(
+        `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'clean answer' }, finish_reason: 'stop' }] })}\n\n` +
+          'data: [DONE]\n\n',
+      );
+    });
+    const baseUrl = await listen(server);
+    try {
+      const client = createClient({ baseUrl, apiKey: 'k', timeoutMs: 5000, retries: 0 });
+      const result = await client.chat({ model: 'm', messages: [{ role: 'user', content: 'hi' }], stream: false });
+      assert.equal(result.ok, true, `${contentType}: ${result.error ?? ''}`);
+      assert.equal(result.error, null, contentType);
+      assert.equal(result.text, 'clean answer', contentType);
+    } finally {
+      server.close();
+    }
+  }
+});
+
+test('client: 超时/网络错误（status 0）不在 RETRYABLE_STATUS，retries/httpRetries>0 也只请求一次', async () => {
+  let served = 0;
+  const server = createServer((_req, _res) => {
+    served += 1;
+  });
+  const baseUrl = await listen(server);
+  try {
+    const client = createClient({ baseUrl, apiKey: 'k', timeoutMs: 300, retries: 2, httpRetries: 2 });
+    const result = await client.chat({ model: 'm', messages: [{ role: 'user', content: 'hi' }], stream: false });
+    assert.equal(served, 1, 'timeout/network (status 0) must not be retried');
+    assert.equal(result.ok, false);
+    assert.equal(result.status, 0);
+    assert.match(result.error ?? '', /^(timeout|network)：/);
+    assert.equal(result.attempts, 1);
+    assert.equal(result.contaminatingRetry, false);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+
+test('client: 错标为 application/json 的截断 SSE（有增量、无 finish_reason 且无 [DONE]）判失败并保留 partial，与 readStream 同口径', async () => {
+  const server = createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: '半截回答' }, finish_reason: null }] })}\n\n`);
+  });
+  const baseUrl = await listen(server);
+  try {
+    const client = createClient({ baseUrl, apiKey: 'k', timeoutMs: 5000, retries: 0 });
+    const result = await client.chat({ model: 'm', messages: [{ role: 'user', content: 'hi' }], stream: false });
+    assert.equal(result.ok, false);
+    assert.match(String(result.error), /stream ended without finish_reason or \[DONE\]/);
+    assert.equal(result.text, '半截回答', '已收到的部分正文保留作 partial 证据');
+  } finally {
+    server.close();
+  }
+});
+
+test('client: 错标为 application/json 的 SSE 有 [DONE] 或有 finish_reason（仅缺其一）不判截断', async () => {
+  // ① 无 finish_reason 但有 [DONE] → 合法终止；② 有 finish_reason='length' 但无 [DONE] → 合法终止
+  const doneOnly = `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'a' }, finish_reason: null }] })}\n\ndata: [DONE]\n\n`;
+  const finishOnly = `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: '' }, finish_reason: 'length' }] })}\n\n`;
+  const bodies = [doneOnly, finishOnly];
+  let index = 0;
+  const server = createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(bodies[index++] ?? bodies[0]);
+  });
+  const baseUrl = await listen(server);
+  try {
+    const client = createClient({ baseUrl, apiKey: 'k', timeoutMs: 5000, retries: 0 });
+    const first = await client.chat({ model: 'm', messages: [{ role: 'user', content: 'hi' }], stream: false });
+    assert.equal(first.ok, true, `有 [DONE] 不应误报截断：${first.error}`);
+    assert.equal(first.text, 'a');
+    const second = await client.chat({ model: 'm', messages: [{ role: 'user', content: 'hi' }], stream: false });
+    assert.equal(second.ok, true, `有 finish_reason 不应误报截断：${second.error}`);
+    assert.equal(second.finishReason, 'length');
+  } finally {
+    server.close();
+  }
+});
+
+test('client: readStream 结束后释放 reader 锁（流正常读完与 EOF 含不完整 UTF-8 尾字节均不悬挂）', async () => {
+  const origFetch = globalThis.fetch;
+  const holder: { stream: ReadableStream<Uint8Array> | null } = { stream: null };
+  try {
+    globalThis.fetch = (async () => {
+      const encoder = new TextEncoder();
+      const frame = `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: '完成' }, finish_reason: 'stop' }] })}\n\n`;
+      holder.stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(frame));
+          // 末尾拼入半个 UTF-8 三字节字符（E4 B8）测试 decoder EOF flush 不抛错
+          controller.enqueue(new Uint8Array([0xe4, 0xb8]));
+          controller.close();
+        },
+      });
+      return new Response(holder.stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    }) as typeof fetch;
+    const client = createClient({ baseUrl: 'https://mock.invalid/v1', apiKey: 'k', timeoutMs: 5000, retries: 0 });
+    const result = await client.chat({ model: 'm', messages: [{ role: 'user', content: 'hi' }], stream: true });
+    assert.equal(result.ok, true, result.error ?? '');
+    assert.equal(result.text, '完成');
+    assert.equal(result.finishReason, 'stop');
+    assert.ok(holder.stream !== null);
+    assert.equal(holder.stream.locked, false, 'readStream 返回后必须释放 reader 锁');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('client: 正常流式成功响应同样保留并脱敏响应头（与中断/非流式/误标 SSE 路径同口径）', async () => {
+  const apiKey = 'CUSTOMKEY-STREAM-HEADERS-999';
+  const server = createServer((_req, res) => {
+    res.writeHead(200, {
+      'content-type': 'text/event-stream',
+      'x-request-id': `stream-rid-${apiKey}`,
+      'openai-version': '2026-01-01',
+    });
+    res.write(
+      `data: ${JSON.stringify({ model: 'm', choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: null }] })}\n\n`,
+    );
+    res.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`);
+  });
+  const baseUrl = await listen(server);
+  try {
+    const client = createClient({ baseUrl, apiKey, timeoutMs: 5000, retries: 0 });
+    const result = await client.chat({ model: 'm', messages: [{ role: 'user', content: 'hi' }], stream: true });
+    assert.equal(result.ok, true, result.error ?? '');
+    assert.equal(result.text, 'ok');
+    assert.equal(result.responseHeaders?.['openai-version'], '2026-01-01', '正常流式成功不得丢失证据响应头');
+    assert.equal(result.responseHeaders?.['x-request-id'], `stream-rid-[redacted]`, '响应头中的运行期 key 必须脱敏');
   } finally {
     server.close();
   }

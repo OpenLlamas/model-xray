@@ -247,15 +247,15 @@ test('diffBaseline marks version/versions/model mismatches incomparable', () => 
 });
 
 test('baseline: probeset_version bump v0.1.0 → current blocks comparison; same version stays comparable', () => {
-  // 当前版本应为 v0.2.2（quality 抗噪：主问题干净答错复采样一次，两次机会口径；沿承 v0.2.1 identity 加强）
-  assert.equal(PROBESET_VERSION, 'v0.2.2');
+  // 当前版本应为 v0.3.0（quality 分层题集 + pass@1 覆盖门控 + 显著性漂移门槛）
+  assert.equal(PROBESET_VERSION, 'v0.3.0');
   const current = baselineOf({ probesetVersion: PROBESET_VERSION });
   const oldV1 = baselineOf({ probesetVersion: 'v0.1.0' });
   const diff = diffBaseline(oldV1, current);
   assert.equal(diff.comparable, false);
   assert.match(diff.skipReason ?? '', /题集版本/);
   assert.ok(diff.skipReason?.includes('v0.1.0'));
-  assert.ok(diff.skipReason?.includes('v0.2.2'));
+  assert.ok(diff.skipReason?.includes('v0.3.0'));
   // 同版本基线照常可比（不存在版本不可比跳过）
   const same = diffBaseline(baselineOf({ probesetVersion: PROBESET_VERSION }), current);
   assert.equal(same.comparable, true);
@@ -292,30 +292,46 @@ test('diffBaseline keeps silent when identity families overlap or a side is empt
   assert.equal(emptySide.items.find((i) => i.probeId === 'identity'), undefined);
 });
 
-function qualityBaseline(accuracy: number): BaselineFile {
-  return baselineOf({ quality: { accuracy, mainCorrect: Math.round(accuracy * 12), mainTotal: 12 } });
+function qualityBaseline(accuracy: number, mainTotal = 12): BaselineFile {
+  const mainCorrect = Math.round(accuracy * mainTotal);
+  return baselineOf({ quality: { accuracy: mainCorrect / mainTotal, mainCorrect, mainTotal } });
 }
 
-test('diffBaseline quality thresholds just below/above 0.15 and 0.30', () => {
-  // Δ=0.148（低于 0.15）→ 不触发
+test('diffBaseline quality thresholds: effect size AND Fisher significance are both required', () => {
+  // Δ=0.14（低于 0.15）→ 不触发
   assert.equal(
-    diffBaseline(qualityBaseline(0.75), qualityBaseline(0.602)).items.find((i) => i.probeId === 'quality'),
+    diffBaseline(qualityBaseline(0.75, 100), qualityBaseline(0.61, 100)).items.find((i) => i.probeId === 'quality'),
     undefined,
   );
-  // Δ=0.155（高于 0.15、低于 0.30）→ warn cap 70
-  const warn = diffBaseline(qualityBaseline(0.75), qualityBaseline(0.595)).items.find((i) => i.probeId === 'quality');
+  // Δ=0.16（高于 0.15、低于 0.30）且 75/100 → 59/100 p<0.01 → warn cap 70
+  const warn = diffBaseline(qualityBaseline(0.75, 100), qualityBaseline(0.59, 100)).items.find((i) => i.probeId === 'quality');
   assert.equal(warn?.level, 'warn');
   assert.equal(warn?.cap, 70);
-  // Δ=0.299（仍低于 0.30）→ warn
-  const near = diffBaseline(qualityBaseline(0.75), qualityBaseline(0.451)).items.find((i) => i.probeId === 'quality');
+  // Δ=0.29（仍低于 0.30）显著 → warn
+  const near = diffBaseline(qualityBaseline(0.75, 100), qualityBaseline(0.46, 100)).items.find((i) => i.probeId === 'quality');
   assert.equal(near?.level, 'warn');
   assert.equal(near?.cap, 70);
-  // Δ=0.301（高于 0.30）→ fail cap 30
-  const fail = diffBaseline(qualityBaseline(0.75), qualityBaseline(0.449)).items.find((i) => i.probeId === 'quality');
+  // Δ=0.31（高于 0.30）显著 → fail cap 30
+  const fail = diffBaseline(qualityBaseline(0.75, 100), qualityBaseline(0.44, 100)).items.find((i) => i.probeId === 'quality');
   assert.equal(fail?.level, 'fail');
   assert.equal(fail?.cap, 30);
   assert.equal(DRIFT_QUALITY_WARN, 0.15);
   assert.equal(DRIFT_QUALITY_FAIL, 0.3);
+});
+
+test('diffBaseline quality: effect size alone without significance is disclosed, not capped', () => {
+  // 9/10 → 6/10：降幅 30%，但 Fisher p≈0.1517 >0.10 → 不扣分，只给 note。
+  const diff = diffBaseline(qualityBaseline(0.9, 10), qualityBaseline(0.6, 10));
+  assert.equal(diff.items.find((i) => i.probeId === 'quality'), undefined);
+  assert.ok(diff.notes.some((n) => n.includes('Fisher') && n.includes('未达统计显著性')), JSON.stringify(diff.notes));
+});
+
+test('diffBaseline quality: inconsistent accuracy/counts skip the delta instead of fabricating drift', () => {
+  const oldOk = qualityBaseline(0.75, 12);
+  const currentBad = baselineOf({ quality: { accuracy: 0.6, mainCorrect: 7, mainTotal: 12 } });
+  const diff = diffBaseline(oldOk, currentBad);
+  assert.equal(diff.items.find((i) => i.probeId === 'quality'), undefined);
+  assert.ok(diff.notes.some((n) => n.includes('计数不自洽')), JSON.stringify(diff.notes));
 });
 
 function qualityBaselineWithSamples(accuracy: number, samples: number = 1): BaselineFile {
@@ -336,8 +352,9 @@ test('diffBaseline skips quality drift when question-bank rounds differ (same se
 });
 
 test('diffBaseline still compares quality when both sides record the same sample count', () => {
-  const warn = diffBaseline(qualityBaselineWithSamples(0.75, 1), qualityBaselineWithSamples(0.55, 1));
-  assert.equal(warn.items.find((i) => i.probeId === 'quality')?.level, 'warn');
+  // 双方显式 5 轮（各 60 题）：48/60 → 36/60 降幅 25%，Fisher p≈0.01385 → warn。
+  const diff = diffBaseline(qualityBaselineWithSamples(0.8, 5), qualityBaselineWithSamples(0.6, 5));
+  assert.equal(diff.items.find((i) => i.probeId === 'quality')?.level, 'warn');
 });
 
 test('diffBaseline skips quality when seeds differ but compares other probes', () => {

@@ -87,3 +87,36 @@ test('estimateCost: reference quality pairing scales with question-bank rounds (
   const deepWithReference = estimateCost(cfg({ deep: true, ...reference }));
   assert.equal(deepWithReference.calls, 151 + 74);
 });
+
+test('estimateCost: opt-in fingerprint adds paired samples + logprob only when enabled', () => {
+  const reference = {
+    referenceBaseUrl: 'https://reference.example.com/v1',
+    referenceApiKey: 'ref-key',
+    referenceModel: 'gpt-4o',
+  };
+  const enabled = estimateCost(cfg({ ...reference, fingerprint: true }));
+  // 108（参考基础）+ 64×2（随机数配对）+ 12（logprob 6 题 × 2 侧）
+  assert.equal(enabled.calls, 248);
+  assert.equal(enabled.inputTokens, 251400 + 64 * 2 * 32 + 12 * 16);
+  assert.equal(estimateCost(cfg({ ...reference, fingerprint: true, fingerprintSamples: 20 })).calls, 160);
+  // 未开启 flag 时 --fingerprint-samples 不改变预估
+  assert.equal(estimateCost(cfg({ ...reference, fingerprintSamples: 20 })).calls, 108);
+  // 参考模型不同名（logprob 不适用）时 fingerprint 不叠加预估
+  assert.equal(
+    estimateCost(cfg({ ...reference, referenceModel: 'claude-3-5-sonnet', fingerprint: true })).calls,
+    84,
+  );
+  // 库调用方绕过 CLI 传越界/小数样本数时，预估与探针共用 clamp 口径（夹到 [20,400]）
+  assert.equal(estimateCost(cfg({ ...reference, fingerprint: true, fingerprintSamples: 5 })).calls, 160);
+  assert.equal(estimateCost(cfg({ ...reference, fingerprint: true, fingerprintSamples: 12.9 })).calls, 160);
+  assert.equal(estimateCost(cfg({ ...reference, fingerprint: true, fingerprintSamples: 999 })).calls, 108 + 2 * 400 + 12);
+  assert.equal(
+    estimateCost(cfg({ ...reference, fingerprint: true, fingerprintSamples: Number.NaN })).calls,
+    248,
+  );
+  assert.equal(estimateCost(cfg({ ...reference, fingerprint: true, fingerprintSamples: -5 })).calls, 160);
+  assert.equal(
+    estimateCost(cfg({ ...reference, fingerprint: true, fingerprintSamples: Number.POSITIVE_INFINITY })).calls,
+    248,
+  );
+});

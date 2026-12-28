@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { exactMcNemarP, linearRegression, mad, median, quantile, stdev, wilsonLowerBound, wilsonUpperBound } from '../../src/stats.js';
+import { exactMcNemarP, fisherExactLowerTail, linearRegression, mad, median, quantile, stdev, wilsonLowerBound, wilsonUpperBound } from '../../src/stats.js';
 
 test('quantile: interpolation and edges', () => {
   const xs = [1, 2, 3, 4, 5];
@@ -76,6 +76,28 @@ test('exactMcNemarP: invalid or out-of-range inputs fail closed to p=1', () => {
   assert.equal(exactMcNemarP(3, 4), 1);
   assert.equal(exactMcNemarP(2.5, 1), 1);
   assert.equal(exactMcNemarP(3, Number.NaN), 1);
+});
+
+test('fisherExactLowerTail: known lower-tail probabilities for drift gating', () => {
+  // 9/10 → 6/10：降幅 30%，但 p≈0.1517 > 0.10，只能披露不能扣分。
+  assert.ok(Math.abs(fisherExactLowerTail(9, 10, 6, 10) - 0.151703) < 1e-5);
+  // 12/12 → 6/12：p≈0.0069 ≤ 0.01，达到 fail 级显著性。
+  assert.ok(Math.abs(fisherExactLowerTail(12, 12, 6, 12) - 0.006865) < 1e-5);
+  // 80/100 → 62/100：p≈0.0039，warn 级显著。
+  assert.ok(Math.abs(fisherExactLowerTail(80, 100, 62, 100) - 0.003886) < 1e-5);
+  // 准确率上升 / 不变时下尾接近 1，不得制造漂移。
+  assert.ok(fisherExactLowerTail(6, 12, 12, 12) > 0.99);
+  assert.ok(fisherExactLowerTail(9, 12, 9, 12) > 0.5);
+});
+
+test('fisherExactLowerTail: invalid counts fail closed to p=1', () => {
+  assert.equal(fisherExactLowerTail(-1, 10, 5, 10), 1);
+  assert.equal(fisherExactLowerTail(11, 10, 5, 10), 1);
+  assert.equal(fisherExactLowerTail(5, 0, 5, 10), 1);
+  assert.equal(fisherExactLowerTail(5.5, 10, 5, 10), 1);
+  assert.equal(fisherExactLowerTail(5, 10, Number.NaN, 10), 1);
+  // 畸形基线超大计数：fail-closed，不得为精确检验分配 O(total) 的阶乘表。
+  assert.equal(fisherExactLowerTail(0, 1_000_000_000, 0, 1_000_000_000), 1);
 });
 
 test('wilsonUpperBound mirrors lower bound and stays in [0,1]', () => {

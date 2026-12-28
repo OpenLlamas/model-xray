@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { redactUrl } from '../../src/redact.js';
+import { redactSecrets, redactUrl } from '../../src/redact.js';
 
 test('redactUrl：抹掉 userinfo 与 query/hash，保留 origin + path', () => {
   assert.equal(redactUrl('https://relay.example.com/v1'), 'https://relay.example.com/v1');
@@ -42,4 +42,49 @@ test('redactUrl：query 里的凭据整段丢弃（不靠猜哪个参数是 key�
   assert.ok(!redactUrl('https://relay.example.com/v1?token=abcdef123456').includes('abcdef123456'));
   // 不可解析的串同样砍掉 ?/# 之后（query 里的凭据不留）
   assert.equal(redactUrl('weird host/v1?token=abcdef123456'), 'weird host/v1');
+  assert.equal(redactUrl(' https://user:pass@bad host/v1'), ' https://bad host/v1');
+  assert.equal(redactUrl(' \thttps://user:pass@bad host/sk-abcdef123456?key=sk-secret123456'), ' \thttps://bad host/sk-***');
+});
+
+test('redactSecrets：抹掉 sk- 形态 key、Bearer 头、JSON 凭据字段与运行期实际 key', () => {
+  assert.equal(redactSecrets('invalid key sk-abcdef123456'), 'invalid key sk-***');
+  assert.equal(redactSecrets('authorization: Bearer abcdef1234567890'), 'authorization: Bearer [redacted]');
+  assert.equal(
+    redactSecrets('{"api_key":"abcdef123456","model":"m"}'),
+    '{"api_key":"[redacted]","model":"m"}',
+  );
+  assert.equal(redactSecrets('echo CUSTOMKEY-123456', ['CUSTOMKEY-123456']), 'echo [redacted]');
+  // 幂等：已脱敏文本再脱敏不变
+  assert.equal(redactSecrets('{"api_key":"[redacted]"}'), '{"api_key":"[redacted]"}');
+  // 短串不得当 key（避免误伤正文）
+  assert.equal(redactSecrets('token abc', ['abc']), 'token abc');
+  // 非凭据文本原样返回
+  assert.equal(redactSecrets('HTTP 503: system cpu overloaded'), 'HTTP 503: system cpu overloaded');
+});
+
+test('redactSecrets：Bearer 中段含 `=` 的 token 与扩展 JSON 凭据字段（password/refresh_token/client_secret）也必须抹掉', () => {
+  assert.equal(redactSecrets('authorization: Bearer abc=def=ghi123456'), 'authorization: Bearer [redacted]');
+  assert.equal(redactSecrets('{"password":"hunter2hunter2"}'), '{"password":"[redacted]"}');
+  assert.equal(redactSecrets('{"refresh_token":"abcdef123456"}'), '{"refresh_token":"[redacted]"}');
+  assert.equal(redactSecrets('{"client_secret":"abcdef123456"}'), '{"client_secret":"[redacted]"}');
+  // 非凭据字段不动；裸 `token` 字段不得抹（logprobs 载荷里它是正常 token 文本）
+  assert.equal(redactSecrets('{"model":"gpt-4o"}'), '{"model":"gpt-4o"}');
+  assert.equal(
+    redactSecrets('{"token":"longtokenvalue","logprob":-0.1}'),
+    '{"token":"longtokenvalue","logprob":-0.1}',
+  );
+});
+
+test('redactSecrets：运行期 key 无论长度都不得留在文本里（短 key 只替换独立词边界处）', () => {
+  // 长 key：全量替换（与 extraSecrets 口径一致）
+  assert.equal(redactSecrets('key=CUSTOMKEY-123456&x=1', [], { runtimeSecrets: ['CUSTOMKEY-123456'] }), 'key=[redacted]&x=1');
+  // 短 key（<8）：独立词边界处必须抹掉——引号/空白/=/&/:/括号等分隔都算边界
+  assert.equal(redactSecrets('invalid api key: k9', [], { runtimeSecrets: ['k9'] }), 'invalid api key: [redacted]');
+  assert.equal(redactSecrets('{"api_key":"k9"}', [], { runtimeSecrets: ['k9'] }), '{"api_key":"[redacted]"}');
+  assert.equal(redactSecrets('Authorization: Bearer k9', [], { runtimeSecrets: ['k9'] }), 'Authorization: Bearer [redacted]');
+  assert.equal(redactSecrets('?key=k9&x=1', [], { runtimeSecrets: ['k9'] }), '?key=[redacted]&x=1');
+  // 短 key 嵌在更长单词里不算回显凭证：不动，避免把正文打花
+  assert.equal(redactSecrets('token k9x rejected', [], { runtimeSecrets: ['k9'] }), 'token k9x rejected');
+  // 空串不得把整段文本打花
+  assert.equal(redactSecrets('plain text', [], { runtimeSecrets: [''] }), 'plain text');
 });

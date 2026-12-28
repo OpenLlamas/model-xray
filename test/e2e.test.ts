@@ -571,20 +571,21 @@ test('e2e thinking-starve quality: all mains excluded → insufficient (denomina
   }
 });
 
-test('e2e thinking-starve quality: partial exclusion keeps correct denominator and scores on usable samples', async () => {
-  // 仅「除以(余数)」与「days→hours」两题不豁免（256/512 均截断被剔除）→ 10/12 有效（≥80% 下限）
+test('e2e thinking-starve quality: partial exclusion keeps 10/10 usable denominator but coverage gate warns 83', async () => {
+  // 仅「代码求值」与「子串计数」两题不豁免（256/512 均截断被剔除）→ 10/12 有效（≥80% 下限）
   const exempt =
-    /一年有几个月|^\s*\d{1,2}\s*[+＋]\s*\d{1,2}\s*等于|^\s*\d{1,2}\s*[×x*]\s*\d{1,2}\s*等于|数列|包含几个|偶数|面积|哪一组更大|Multiply|JSON|%|计算|个苹果/;
+    /一年有几个月|^\s*\d{1,2}\s*[+＋]\s*\d{1,2}\s*等于|^\s*\d{1,2}\s*[×x*]\s*\d{1,2}\s*等于|数列|包含几个|偶数|面积|哪一组更大|Multiply|JSON|%|计算|个苹果|days equal/;
   const mock = await createMockServer({ mode: 'thinking-starve', starveBelow: 600, starveExempt: exempt });
   try {
     const report = await audit(mock, { expect: [], seed: 99 });
     const quality = report.outcomes.find((o) => o.id === 'quality');
     assert.ok(quality);
     assert.equal(quality?.status, 'ok');
-    assert.equal(quality?.level, 'pass');
+    assert.equal(quality?.level, 'warn');
     assert.equal(quality?.metrics['main'], '10/10');
     assert.equal(quality?.metrics['excluded'], 2);
-    assert.equal(quality?.score, 100);
+    assert.equal(quality?.score, 83);
+    assert.match(quality?.headline ?? '', /主问题覆盖仅 10\/12/);
     assert.ok(quality?.findings.some((f) => /剔除分母/.test(f.message)), JSON.stringify(quality?.findings));
   } finally {
     mock.server.close();
@@ -609,10 +610,9 @@ test('e2e thinking-starve: 401 endpoint makes no starvation retries (request-cou
 
 // --- F1 复采样抗噪 / 防洗白（v0.2.2）：mock retry-fix 端到端 ---
 
-test('e2e retry-fix (perturb=3): first-answer noise mostly recovered → pass@1 9/12 首答自达 0.9 线 → pass 92', async () => {
+test('e2e retry-fix (perturb=3): first-answer noise mostly recovered → pass@1 9/12=0.75 → warn 75', async () => {
   // 端点对前 3 个主题首答 +1 扰动、同题面重放返回正确答案——pass@1 主口径下首答 9/12 = 0.75
-  // < 0.9 → warn；复采样恢复 3 题仅披露（recovered metric + info finding）。
-  // 注：本测试名与旧两次机会口径「pass 100」的差别是 2026-10-19 裁决的主指标变更。
+  // < 0.9 → warn；复采样恢复 3 题仅披露（recovered metric + info finding），不把首次失误洗成 pass。
   const mock = await createMockServer({ mode: 'retry-fix' });
   try {
     const report = await audit(mock, { expect: ['vision', 'tool'] });
@@ -637,14 +637,14 @@ test('e2e retry-fix (perturb=3): first-answer noise mostly recovered → pass@1 
   }
 });
 
-test('e2e retry-fix whitewash guard (perturb=12): all topics first-wrong → pass@1 0/12，复采恢复 → warn 封顶 80', async () => {
+test('e2e retry-fix whitewash guard (perturb=12): all topics first-wrong → pass@1 0/12，复采恢复不再加分', async () => {
   const mock = await createMockServer({ mode: 'retry-fix', retryFixPerturb: 12 });
   try {
     const report = await audit(mock, { expect: [] });
     const quality = report.outcomes.find((o) => o.id === 'quality');
     assert.ok(quality);
     assert.equal(quality?.level, 'warn', quality?.headline);
-    assert.equal(quality?.score, 80);
+    assert.equal(quality?.score, 0);
     assert.equal(quality?.metrics['main'], '0/12');
     assert.equal(quality?.metrics['main_recovered'], '12/12');
     assert.equal(quality?.metrics['recovered'], 12);
@@ -952,5 +952,63 @@ test('cli: honest audit without price/balance still concludes on usage (exit 0, 
   } finally {
     mock.server.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('e2e runner 接线：fingerprint 默认零痕迹，开启后纳入 outcomes/scores/phase，库层异模参考零指纹请求', async () => {
+  const mock = await createMockServer({ mode: 'honest', balanceRate: 1 });
+  try {
+    const defaultActivity: string[] = [];
+    const defaultReport = await audit(mock, { expect: [] }, (m) => defaultActivity.push(m));
+    assert.ok(!defaultReport.outcomes.some((o) => o.id === 'fingerprint'));
+    assert.ok(!defaultReport.scores.some((s) => s.id === 'fingerprint'));
+    assert.equal(defaultReport.evidence.filter((e) => e.probe === 'fingerprint').length, 0);
+    assert.ok(!defaultActivity.some((line) => line.includes('阶段 fingerprint')));
+
+    const enabledActivity: string[] = [];
+    const enabled = await audit(
+      mock,
+      {
+        expect: [],
+        fingerprint: true,
+        fingerprintSamples: 20,
+        referenceBaseUrl: mock.baseUrl,
+        referenceApiKey: 'test-key',
+        referenceModel: 'gpt-4o',
+      },
+      (m) => enabledActivity.push(m),
+    );
+    const fp = enabled.outcomes.find((o) => o.id === 'fingerprint');
+    assert.ok(fp, '开启 --fingerprint 后 outcomes 应含 fingerprint');
+    assert.ok(enabledActivity.some((line) => line.includes('阶段 fingerprint（统计指纹）')));
+    const fpScore = enabled.scores.find((s) => s.id === 'fingerprint');
+    assert.ok(fpScore);
+    assert.equal(fpScore.weight, 5);
+    assert.equal(fpScore.status, fp.status);
+    // 20 对随机数：mock 对随机数题回固定中文文本，解析失败 → insufficient 不扣分，主/参考证据分别标记。
+    const fpEvidence = enabled.evidence.filter((e) => e.probe === 'fingerprint');
+    assert.equal(fpEvidence.filter((e) => e.label.startsWith('fp-random main #')).length, 20);
+    assert.equal(fpEvidence.filter((e) => e.label.startsWith('fp-random reference #')).length, 20);
+    assert.ok(fpEvidence.filter((e) => e.label.startsWith('fp-random reference #')).every((e) => e.endpoint === 'reference'));
+    assert.equal(fp.status, 'insufficient');
+    assert.equal(fp.score, null);
+    assert.equal(fpScore.score, null);
+
+    // 库调用方绕过 CLI 传异模 referenceModel：runner 仍安全跳过，零指纹证据、不抛出。
+    const skipped = await audit(mock, {
+      expect: [],
+      fingerprint: true,
+      fingerprintSamples: 20,
+      referenceBaseUrl: mock.baseUrl,
+      referenceApiKey: 'test-key',
+      referenceModel: 'gpt-4o-mini',
+    });
+    const fpSkipped = skipped.outcomes.find((o) => o.id === 'fingerprint');
+    assert.ok(fpSkipped);
+    assert.equal(fpSkipped.status, 'insufficient');
+    assert.equal(fpSkipped.metrics['fp_skipped'], 1);
+    assert.equal(skipped.evidence.filter((e) => e.probe === 'fingerprint').length, 0);
+  } finally {
+    mock.server.close();
   }
 });

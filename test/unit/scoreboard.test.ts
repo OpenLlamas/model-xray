@@ -84,6 +84,17 @@ test('scoreboard：可用性（aborted 不入分母只入观测；全 aborted �
   assert.equal(card.observed.aborted, 1, 'aborted 计入观测');
 });
 
+test('scoreboard：上游中途断流（upstreamInterrupted）入可用性分母并判失败，区别于客户端 aborted', () => {
+  const d = computeDimensions(
+    [sample({ status: 200, upstreamInterrupted: true }), sample({ status: 200 }), sample({ status: 0, aborted: true })],
+    null,
+  );
+  assert.equal(dim(d, 'availability').score, 50, '上游断流计入分母并计失败（1/2），客户端 aborted 仍剔除分母');
+  const allInterrupted = computeDimensions([sample({ status: 200, upstreamInterrupted: true })], null);
+  assert.equal(dim(allInterrupted, 'availability').score, 0, '持续上游断流不得显示可用性 100');
+  assert.equal(allInterrupted.find((x) => x.id === 'availability')?.level, 'fail');
+});
+
 test('scoreboard：计量维度（usage 判定缺失 → N/A；rejected 占比扣分）', () => {
   const d = computeDimensions([sample(), sample({ usage: null, usageRejected: 'inconsistent' })], null);
   assert.equal(dim(d, 'billing').score, 50);

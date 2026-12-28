@@ -1,7 +1,7 @@
 import { chmodSync, mkdirSync } from 'node:fs';
 import { appendFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { Usage, UsageRejection } from '../types.js';
+import type { Level, ProbeStatus, Usage, UsageRejection } from '../types.js';
 
 /**
  * guard 审计日志条目（JSONL，每行一个 JSON 对象）。
@@ -15,7 +15,7 @@ export interface RequestEntry {
   ts: string;
   id: string;
   method: string;
-  /** 请求目标 path（已去 query，已拒绝穿越路径） */
+  /** 请求目标 path（已去 query，已拒绝穿越路径，sk- 形态与运行期 key 已脱敏） */
   path: string;
   /** 客户端收到的状态码；0 表示连接中断未产生响应 */
   status: number;
@@ -88,16 +88,37 @@ export interface AnomalyEntry {
 
 export interface FingerprintEntry {
   type: 'fingerprint';
+  /** 显式区分：本事件是模型自述身份族复核，不是统计分布指纹（stat_fingerprint）。旧行缺失按 identity_family 解读 */
+  kind: 'identity_family';
   ts: string;
-  /** 本轮主动指纹复核使用的模型名（取窗口内出现最多的请求模型） */
+  /** 本轮主动指纹复核使用的模型名（取监控进程启动以来累计计数最多的请求模型，modelCounts 不按窗口清零） */
   model: string;
   /** 模型族指纹并集（复用 src/probes/identity.ts 的 families 语义）；空数组表示无有效自述 */
   families: string[];
+  /** 上次有效自述的模型族集合；首次复核为空数组（旧行缺失） */
+  previousFamilies: string[];
   refusalRate: number | null;
   samples: number;
   /** 与上次指纹对比：none=一致或首次；warn=模型族集合完全漂移 */
   drift: 'none' | 'warn';
   message: string;
+}
+
+export interface StatFingerprintEntry {
+  type: 'stat_fingerprint';
+  ts: string;
+  /** 被审计的观测模型（取监控进程启动以来累计计数最多的请求模型，modelCounts 不按窗口清零） */
+  model: string;
+  /** 同模型参考端点使用的模型名（缺省与 model 相同） */
+  referenceModel: string;
+  status: ProbeStatus;
+  level: Level;
+  score: number | null;
+  /** 探针 fp_verdict 原值（match / mixed_routing / mismatch / inconclusive / insufficient / null；mixed_routing 严重程度由 level/score 区分：warn 55 或 fail 40） */
+  verdict: string | null;
+  message: string;
+  /** 探针指标原样落盘（不含正文/凭证；键名经 journal 脱敏兜底） */
+  metrics: Record<string, number | string | null>;
 }
 
 /** 评分卡单维度（id/score/level；观测值不进 dims，单列在 observed） */
@@ -120,7 +141,13 @@ export interface ScoreEntry {
   overall: { score: number | null; level: 'ok' | 'warn' | 'fail' | 'na' };
 }
 
-export type JournalEntry = RequestEntry | ReconcileEntry | AnomalyEntry | FingerprintEntry | ScoreEntry;
+export type JournalEntry =
+  | RequestEntry
+  | ReconcileEntry
+  | AnomalyEntry
+  | FingerprintEntry
+  | StatFingerprintEntry
+  | ScoreEntry;
 
 /**
  * 凭证类字段名（不区分大小写、按精确名或明确复合词匹配）。

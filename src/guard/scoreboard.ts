@@ -16,6 +16,8 @@ export interface ScoreSample {
   status: number;
   /** 客户端提前断连导致转发中止 */
   aborted: boolean;
+  /** 上游中途断流/截断（非客户端断连）：入可用性分母且判为不可用；可选兼容未提供该字段的旧调用方 */
+  upstreamInterrupted?: boolean;
   modelReq: string | null;
   modelResp: string | null;
   usage: Usage | null;
@@ -82,7 +84,8 @@ const COST_SCORE: Readonly<Record<CostVerdict, number | null>> = { ok: 100, warn
 
 /**
  * 维度计算（纯函数，便于单测）：
- * - 可用性：非 aborted 样本中 2xx 占比；非 aborted 样本为 0 → N/A（aborted 不进分母，只进观测）；
+ * - 可用性：非 aborted 样本中 2xx 且未发生上游中途断流（upstreamInterrupted）的占比；非 aborted 样本为 0 → N/A
+ *   （客户端断连 aborted 不进分母只进观测；上游断流属上游不可用，进分母并判失败）；
  * - 计量：有判定样本（usage!=null || usageRejected!=null）中 usageRejected==null 占比；无判定样本 → N/A；
  * - 身份：modelReq/modelResp 均非 null 样本中相等占比（比较经 canonicalModelId 归一（大小写/分隔符不敏感），与 buildAnomalies model_mismatch 口径一致）；无样本 → N/A；
  * - 时延：ttftMs!=null 样本的 p50 分段（≤2000ms→100、≤5000→85、≤8000→70、否则 50）；无样本 → N/A；
@@ -96,7 +99,10 @@ export function computeDimensions(
   const availability =
     nonAborted.length === 0
       ? { id: 'availability' as const, score: null, level: 'na' as const }
-      : graded('availability', pct(nonAborted.filter((s) => s.status >= 200 && s.status < 300).length, nonAborted.length));
+      : graded(
+          'availability',
+          pct(nonAborted.filter((s) => s.status >= 200 && s.status < 300 && s.upstreamInterrupted !== true).length, nonAborted.length),
+        );
 
   const judged = samples.filter((s) => s.usage !== null || s.usageRejected !== null);
   const billing =

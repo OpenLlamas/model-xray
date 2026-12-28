@@ -15,6 +15,7 @@ import { parsePriceFlags } from './price-flags.js';
 import { redactUrl } from './redact.js';
 import { isPlausibleQuotaPerUnit, QUOTA_PER_UNIT_MAX, QUOTA_PER_UNIT_MIN } from './pricing.js';
 import { canonicalModel } from './probes/logprob.js';
+import { clampFingerprintSamples, FP_DEFAULT_SAMPLES } from './fingerprint-stats.js';
 import type { AuditReport, RunConfig } from './types.js';
 
 const HELP = `model-xray — audit OpenAI-compatible endpoints for fake or watered-down models
@@ -36,9 +37,14 @@ test Options:
   --base-url <url>          Endpoint base URL, e.g. https://relay.example.com/v1
   --key <key>               API key (or env MODEL_XRAY_KEY / OPENAI_API_KEY)
   --model <model>           Model name to audit, e.g. gpt-4o
-  --reference-base-url <url>  Optional same-model reference endpoint: quality/tokenizer/logprob differentials
+  --reference-base-url <url>  Optional same-model reference endpoint: quality/tokenizer/logprob/fingerprint differentials
   --reference-api-key <key>   Reference endpoint API key (or env MODEL_XRAY_REFERENCE_KEY)
   --reference-model <model>   Reference model name (default: same as --model)
+  --fingerprint             Opt-in professional statistical fingerprint: random 1..100 dual-resolution (decile + 100-bin)
+                            JSD test + signed split-half interaction + logprob top-k/gap; requires canonical same-model
+                            reference (date-pinned mismatch exits 2 with zero requests; reference drift abstains)
+  --fingerprint-samples <n> Random-number samples per side with --fingerprint, integer in [20, 400] (default: 64;
+                            each sample = 1 main + 1 reference call; plus 6 logprob prompts x 2 sides)
   --claimed-context <n>     Advertised context window in tokens, integer in [1000, 100000000] (enables context probe)
   --expect <list>           Claimed capabilities, comma-separated from: vision,tool,thinking (or "none"; default: vision,tool)
   --price-input <n>         Claimed input price per 1M tokens, must be > 0 (with --price-output, enables price-based billing check)
@@ -57,9 +63,10 @@ test Options:
   --read-balance            Opt-in balance reconciliation: read balance before/after the probe sequence and compute
                             the measured ratio (Δspend ÷ expected cost); requires --price-input/--price-output and
                             the claimed price unit must match the reconciled balance unit (usually USD)
-  --retries <n>             Retries per request on 200 empty bodies, integer in [0, 3] (default: 1)
-  --http-retries <n>        Retries per request on 408/409/429/5xx gateway rejections (not billed, safe to retry), integer in [0, 6] (default: 2)
-                             注意：每次重试都会真实计费；默认重试 1 次以应对瞬时 5xx/空流，重试会令实扣倍率判定作废（防重复计费污染）
+  --retries <n>             Retries per request on 200 empty bodies, integer in [0, 3] (default: 1); each retry is billed, so it marks the run as billing-contaminated
+  --http-retries <n>        Retries per request on 408/409/429/500/502/503/504, integer in [0, 6] (default: 2); only 429/503 are gateway
+                             rejections (never entered inference, usually not billed → safe to retry); 408/409/500/502/504 may already be billed →
+                             retry marks the run as billing-contaminated (measured-rate verdict voided). 超时/网络错误（status=0）不重试。
   --baseline <path>         Compare fingerprints against a baseline file (seed is reused unless --seed)
   --baseline-out <path>     Where to write this run's baseline (default: reports/baseline-<model>-<YYYY-MM-DD_HH-mm-ss>.json)
   --token-reference <path>  Compare prompt token counts against a prior audit report of the SAME model（识别全量等比虚增：线性回归对此不可见；须为同名模型、同题集版本的本工具 JSON 报告）
@@ -120,6 +127,8 @@ async function main(argv: string[]): Promise<number> {
         'reference-base-url': { type: 'string' },
         'reference-api-key': { type: 'string' },
         'reference-model': { type: 'string' },
+        fingerprint: { type: 'boolean', default: false },
+        'fingerprint-samples': { type: 'string' },
         'claimed-context': { type: 'string' },
         'context-samples': { type: 'string' },
         'quality-samples': { type: 'string' },
@@ -176,21 +185,25 @@ async function main(argv: string[]): Promise<number> {
     return 2;
   }
 
-  const baseUrl = values['base-url'] ?? '';
-  const model = values.model ?? '';
-  const apiKey = values.key ?? process.env['MODEL_XRAY_KEY'] ?? process.env['OPENAI_API_KEY'] ?? '';
+  // 首尾空白必须先剥：new URL(' https://x/v1 ') 会静默通过校验，但拼出的请求路径含 %20 → 404；
+  // 纯空白 --model 会被原样发成 "model":"   " → 400；纯空白 --key 会绕过非空判断。与 reference-model / serve / web 的 trim 口径一致。
+  const baseUrl = (values['base-url'] ?? '').trim();
+  const model = (values.model ?? '').trim();
+  const apiKey = (values.key ?? process.env['MODEL_XRAY_KEY'] ?? process.env['OPENAI_API_KEY'] ?? '').trim();
   if (!baseUrl || !model) {
     console.error('缺少必填参数 --base-url 与 --model。');
     console.error('示例：model-xray test --base-url https://relay.example.com/v1 --key sk-xxx --model gpt-4o');
     console.error(HELP);
     return 2;
   }
-  try {
-    new URL(baseUrl);
-  } catch {
-    // 回显前脱敏：非法 URL 里也可能有 user:pass@，直接打印等于把凭据写进终端日志。
-    console.error(`--base-url 不是合法 URL：${redactUrl(baseUrl)}`);
-    console.error('示例：--base-url https://relay.example.com/v1（通常以 /v1 结尾）');
+  const baseUrlError = endpointUrlError(
+    baseUrl,
+    'base-url',
+    '--base-url https://relay.example.com/v1（通常以 /v1 结尾）',
+    '凭证请走 --key 或环境变量 MODEL_XRAY_KEY',
+  );
+  if (baseUrlError !== null) {
+    console.error(baseUrlError);
     return 2;
   }
   if (!apiKey && !values['dry-run']) {
@@ -199,9 +212,9 @@ async function main(argv: string[]): Promise<number> {
     return 2;
   }
 
-  const referenceBaseUrl = values['reference-base-url'] ?? '';
+  const referenceBaseUrl = (values['reference-base-url'] ?? '').trim();
   const referenceApiKey =
-    values['reference-api-key'] ?? process.env['MODEL_XRAY_REFERENCE_KEY'] ?? '';
+    (values['reference-api-key'] ?? process.env['MODEL_XRAY_REFERENCE_KEY'] ?? '').trim();
   const referenceModelRaw = values['reference-model'];
   const referenceOnlyFlags =
     values['reference-api-key'] !== undefined || referenceModelRaw !== undefined;
@@ -212,11 +225,14 @@ async function main(argv: string[]): Promise<number> {
       return 2;
     }
   } else {
-    try {
-      new URL(referenceBaseUrl);
-    } catch {
-      console.error(`--reference-base-url 不是合法 URL：${redactUrl(referenceBaseUrl)}`);
-      console.error('示例：--reference-base-url https://api.openai.com/v1（通常以 /v1 结尾）');
+    const referenceUrlError = endpointUrlError(
+      referenceBaseUrl,
+      'reference-base-url',
+      '--reference-base-url https://api.openai.com/v1（通常以 /v1 结尾）',
+      '凭证请走 --reference-api-key 或环境变量 MODEL_XRAY_REFERENCE_KEY',
+    );
+    if (referenceUrlError !== null) {
+      console.error(referenceUrlError);
       return 2;
     }
     if (!referenceApiKey && !values['dry-run']) {
@@ -229,6 +245,45 @@ async function main(argv: string[]): Promise<number> {
   if (referenceBaseUrl !== '' && referenceModel === '') {
     console.error('--reference-model 不能为空字符串。');
     return 2;
+  }
+
+  const fingerprint = values.fingerprint === true;
+  let fingerprintSamples: number | undefined;
+  if (values['fingerprint-samples'] !== undefined) {
+    const parsedFingerprintSamples = strictInt(values['fingerprint-samples'], 20, 400, 'fingerprint-samples', '64');
+    if (parsedFingerprintSamples === null) return 2;
+    fingerprintSamples = parsedFingerprintSamples;
+  }
+  if (fingerprintSamples !== undefined && !fingerprint) {
+    console.error(
+      `--fingerprint-samples 必须与 --fingerprint 一起使用。收到：--fingerprint-samples ${JSON.stringify(values['fingerprint-samples'] ?? '')}。`,
+    );
+    console.error(
+      '示例：--fingerprint --fingerprint-samples 64 --reference-base-url https://api.openai.com/v1 --reference-api-key sk-xxx',
+    );
+    return 2;
+  }
+  if (fingerprint) {
+    if (referenceBaseUrl === '') {
+      console.error('--fingerprint 需要同模型参考端点：请同时提供 --reference-base-url 与 --reference-api-key（可选 --reference-model）。');
+      console.error(
+        '示例：model-xray test --base-url https://relay.example.com/v1 --key sk-xxx --model gpt-4o --fingerprint --reference-base-url https://api.openai.com/v1 --reference-api-key sk-xxx --reference-model gpt-4o',
+      );
+      return 2;
+    }
+    const fingerprintMainCanonical = canonicalModel(model);
+    const fingerprintReferenceCanonical = canonicalModel(referenceModel);
+    if (
+      fingerprintMainCanonical === '' ||
+      fingerprintReferenceCanonical === '' ||
+      fingerprintMainCanonical !== fingerprintReferenceCanonical
+    ) {
+      console.error(
+        `--fingerprint 要求参考端点与请求模型为同一模型：收到 model=${JSON.stringify(model)}、reference-model=${JSON.stringify(referenceModel)}（规范化后不一致或为空）。`,
+      );
+      console.error('示例：--model gpt-4o --reference-model gpt-4o（或 openai/gpt-4o 等仅前缀/大小写/分隔符差异的同一模型名；日期钉版如 gpt-4o-2024-08-06 视为不同模型会被拒绝）');
+      return 2;
+    }
   }
 
   let claimedContext: number | null = null;
@@ -418,6 +473,8 @@ async function main(argv: string[]): Promise<number> {
     referenceBaseUrl: referenceBaseUrl === '' ? null : referenceBaseUrl,
     referenceApiKey: referenceBaseUrl === '' ? null : referenceApiKey || null,
     referenceModel: referenceBaseUrl === '' ? null : referenceModel,
+    fingerprint,
+    fingerprintSamples,
     claimedContext,
     expect,
     deep: values.deep === true,
@@ -459,6 +516,12 @@ async function main(argv: string[]): Promise<number> {
   }
 
   if (values['dry-run']) {
+    // 预估按参考功能开关口径（与 --dry-run 可省略 key 的契约一致）；缺 key 时明示实跑前提，避免误以为无需 key。
+    if (cfg.referenceBaseUrl && cfg.referenceModel && !cfg.referenceApiKey) {
+      console.error(
+        '提示：当前预估已计入参考端点调用，但未提供参考 key；实跑须补 --reference-api-key 或环境变量 MODEL_XRAY_REFERENCE_KEY（库调用缺 key 时参考侧零请求）。',
+      );
+    }
     console.error('dry-run：未发送任何请求。');
     return 0;
   }
@@ -588,6 +651,13 @@ export function estimateCost(cfg: RunConfig): { calls: number; inputTokens: numb
     mainCanonical === referenceCanonical;
   const referenceCalls =
     referenceConfigured ? 14 + 12 * qualityRounds + (logprobEligible ? 24 : 0) : 0;
+  // 专业统计指纹（opt-in --fingerprint，需同模型参考端点）：随机数配对 2×N 次 + logprob 6 题 ×2 侧（最坏 12 次）。
+  // N 与探针执行同样经过 clampFingerprintSamples（范围 [20,400]，缺省 64），保证预估与实跑一致。
+  const fingerprintSamples = cfg.fingerprintSamples === undefined ? FP_DEFAULT_SAMPLES : clampFingerprintSamples(cfg.fingerprintSamples);
+  const fingerprintCalls =
+    cfg.fingerprint === true && logprobEligible ? 2 * fingerprintSamples + 12 : 0;
+  const fingerprintInputTokens =
+    cfg.fingerprint === true && logprobEligible ? 2 * fingerprintSamples * 32 + 12 * 16 : 0;
   const calls =
     contextCalls +
     billingCalls +
@@ -599,13 +669,15 @@ export function estimateCost(cfg: RunConfig): { calls: number; inputTokens: numb
     // quality 主问题复采样上限（仅干净答错时触发；最坏每轮 +12）
     12 * qualityRounds +
     9 + // ttft 观测：5 串行 + 1 轮 4 并发（重试不计入）
-    referenceCalls;
+    referenceCalls +
+    fingerprintCalls;
   const inputTokens =
     contextTokens +
     billingInputTokens +
     15000 +
     (cfg.expect.includes('vision') ? 1200 : 0) +
-    (referenceConfigured ? 12000 * qualityRounds : 0);
+    (referenceConfigured ? 12000 * qualityRounds : 0) +
+    fingerprintInputTokens;
   return { calls, inputTokens };
 }
 
@@ -628,6 +700,44 @@ function readVersion(): string {
   } catch {
     return '0.0.0';
   }
+}
+
+/**
+ * 原始串的 authority 里是否出现 `@`：覆盖 `https://@host`、`https://:@host` 这类
+ * 解析后 username/password 均为空的空 userinfo（URL 解析会把它们归一化掉，仅看解析结果会漏判）。
+ */
+export function hasUserinfoAuthority(raw: string): boolean {
+  const authority = /^[a-zA-Z][\w+.-]*:\/\/([^/?#]*)/.exec(String(raw).trimStart())?.[1] ?? '';
+  return authority.includes('@');
+}
+
+/**
+ * 端点 URL 校验（与 guard CLI / serve / web 同口径）：必须 http(s)，且不得带 userinfo、query、fragment。
+ * 中转站常把 key 写进 query（?key=sk-xxx）或 userinfo（https://user:pass@host）；带 query 的 baseUrl 拼上
+ * /chat/completions 会得到 `…/v1?key=sk-xxx/chat/completions`（路径错、凭据还会进日志与报告），userinfo 同理
+ * （fetch 对带凭据 URL 直接报错，且凭据会随 baseUrl 进入请求链与回显），故一律拒绝而不是猜测。
+ * 空 query/fragment（`…/v1?`、`…/v1#`）在 URL 解析后 search/hash 为空串，但拼路径同样会错，故按原串判断。
+ * 回显一律走 redactUrl（抹 userinfo/query/hash + 遮蔽 sk- 片段）。合法返回 null，非法返回错误文案。
+ */
+function endpointUrlError(raw: string, flag: string, example: string, credentialHint: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return `--${flag} 不是合法 URL：${redactUrl(raw)}\n示例：${example}`;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return `--${flag} 协议必须是 http/https。收到：${redactUrl(raw)}\n示例：${example}`;
+  }
+  // 先判 query/fragment（凭据最常藏在这里），再判 userinfo：两者同现时保留既有 query 口径文案。
+  if (parsed.search !== '' || parsed.hash !== '' || raw.includes('?') || raw.includes('#')) {
+    return `--${flag} 不得携带 query 或 fragment（${credentialHint}）。收到：${redactUrl(raw)}\n示例：${example}`;
+  }
+  // 文案里不写 `user:pass` 字面量：回显断言与外部消费方按「不得出现 user:pass」检查凭据泄露。
+  if (parsed.username !== '' || parsed.password !== '' || hasUserinfoAuthority(raw)) {
+    return `--${flag} 不得携带 userinfo（用户名/密码 @host）（${credentialHint}）。收到：${redactUrl(raw)}\n示例：${example}`;
+  }
+  return null;
 }
 
 /**

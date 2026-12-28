@@ -1,6 +1,6 @@
 import type { AuditReport, EvidenceRecord, ProbeOutcome, ScoreEntry } from '../types.js';
 import { FAIL_LEVEL_SCORE_CAP, PROBE_ORDER, statusTag, verdictLabel } from '../scoring.js';
-import { collectAnomalies } from './summary.js';
+import { collectAnomalies, formatEvidenceRefs } from './summary.js';
 import { CREDIBILITY_NOTE, HIDDEN_METRICS, billingSummaryRows } from './markdown.js';
 
 /** 每维度一行静态说明：测什么 / 评分依据（纯展示，不参与评分）。 */
@@ -11,6 +11,7 @@ const DIMENSION_DESC: Readonly<Record<string, string>> = {
   capability: '标称能力实测：vision/tool/thinking 逐项验证而非只看宣称；评分依据：标称能力实测通过率',
   quality: '程序化题集：版本化可复现题集对照参考答案；评分依据：程序化判定的正确率',
   tokenizer: 'tokenizer 指纹（可选参考端点）：7 类固定语料比较输入 token 增量向量；至少 5 类可比才评分，≥3 类且中位差 ≥20% 判不匹配',
+  fingerprint: '专业统计指纹（opt-in --fingerprint，需规范化同名参考端点，日期钉版不同不混比）：配对随机数 1..100（带纯字母防缓存 tag，回显不污染数字解析）十位桶/100 桶双分辨率 JSD 置换检验（超额效应量 + Holm 校正）+ 分半有向同期交互 + logprob 首 token 分布/几何间隙；行为显著且双证据或半段复现才判 fail，路由分裂须主向交互显著（logprob 偏离不单独放行），参考基线自身显著漂移则 insufficient 披露不归罪主也不扣分，单维度/温度剥除/恒值污染只 warn（warn 分仍计入总分），解析不足不扣分',
   ttft: '流式首字延迟：采样 TTFT 分位数；观测项不计分，仅披露 p50/p95（非流式响应计至完整响应体到达）',
   decoy: '诱饵对照项：不计分，仅用于识别「对固定题集特判」的端点',
 };
@@ -76,7 +77,7 @@ ${
         .map(
           (a) =>
             `<li><span class="tag ${a.level}">${esc(a.level.toUpperCase())}</span> <span class="dim">${esc(a.probe)}</span> ${esc(a.message)}${
-              a.evidenceIds.length > 0 ? ` <span class="muted">(${esc(a.evidenceIds.join(', '))})</span>` : ''
+              a.evidenceIds.length > 0 ? ` <span class="muted">(${esc(formatEvidenceRefs(a.evidenceIds))})</span>` : ''
             }</li>`,
         )
         .join('\n')}</ul>`
@@ -123,7 +124,7 @@ function renderOutcome(outcome: ProbeOutcome, scoreOverride?: number | null): st
   const findings = outcome.findings
     .map((f) => {
       const cls = f.level === 'fail' ? 'fail' : f.level === 'warn' ? 'warn' : 'unknown';
-      const refs = f.evidenceIds.length > 0 ? ` <span class="muted">(${esc(f.evidenceIds.join(', '))})</span>` : '';
+      const refs = f.evidenceIds.length > 0 ? ` <span class="muted">(${esc(formatEvidenceRefs(f.evidenceIds))})</span>` : '';
       return `<li><span class="tag ${cls}">${esc(f.level.toUpperCase())}</span> ${esc(f.message)}${refs}</li>`;
     })
     .join('\n');
@@ -167,8 +168,15 @@ function truncationNote(preview: string, fullChars: number): string {
   return shown >= fullChars && !preview.endsWith('…') ? '' : `（预览 ${shown}/${fullChars} 字符，已截断）`;
 }
 
+/**
+ * HTML 渲染边界的统一出口：先剥离上游可控的 C0/C1 控制字符（ESC/CSI/OSC 52 等终端转义序列头，
+ * 被审端点的错误体/生成文本/回显模型名可夹带），\r\n 与孤立 \r 归一为 \n；保留 \t 与 \n 以维持
+ * <pre> 预览排版。与 console.ts / markdown.ts 同一「渲染边界统一剥离、JSON 保留原文」契约。
+ */
 function esc(text: string): string {
   return text
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')

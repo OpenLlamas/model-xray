@@ -479,3 +479,144 @@ test('guard reconcile：分辨率不一致（qpu 锁定）→ spendBetween null 
     harness.cleanup();
   }
 });
+
+test('guard reconcile：窗口被指纹探针直连主端点扣费覆盖 → skipped 不虚报，干净窗口恢复倍率', async () => {
+  // 无外部探针时 2.5×UNIT_COST / UNIT_COST 会判 warn；叠加探针未入分母的扣费更会虚高到 >1.5 fail。
+  // 有探针活动的窗口必须 skipped（ratio=null，评分卡成本维度回 N/A），探针结束后的干净窗口正常出倍率。
+  const probeExtra = 0.02;
+  const harness = makeHarness([
+    spent(0),
+    spent(2.5 * UNIT_COST + probeExtra),
+    spent(2.5 * UNIT_COST + probeExtra + UNIT_COST),
+  ]);
+  try {
+    const reconciler = harness.makeReconciler();
+    await reconciler.initialize();
+    reconciler.recordCompletion(USAGE);
+    reconciler.beginExternalProbe();
+    reconciler.endExternalProbe();
+    await reconciler.tick(false);
+
+    reconciler.recordCompletion(USAGE);
+    await reconciler.tick(false);
+
+    const entries = await readReconcileEntries(harness);
+    assert.equal(entries.length, 2);
+    assert.equal(entries[0]?.verdict, 'skipped');
+    assert.equal(entries[0]?.ratio, null);
+    assert.match(entries[0]?.message ?? '', /探针/);
+    assert.equal(entries[1]?.verdict, 'ok');
+    assert.ok(Math.abs((entries[1]?.ratio ?? 0) - 1) < 1e-9, `干净窗口应恢复 ratio=1，实际 ${entries[1]?.ratio}`);
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test('guard reconcile：探针跨多个窗口运行时每个重叠窗口均 skipped，空窗探针扣费也留 skipped 痕迹', async () => {
+  const harness = makeHarness([
+    spent(0),
+    spent(0.01),
+    spent(0.02),
+    spent(0.02 + UNIT_COST),
+    spent(0.02 + 2 * UNIT_COST),
+  ]);
+  try {
+    const reconciler = harness.makeReconciler();
+    await reconciler.initialize();
+    // 窗口 1：无转发请求，仅探针运行并产生余额扣减 → 不得走空窗静默漏记，应落 skipped
+    reconciler.beginExternalProbe();
+    await reconciler.tick(false);
+    // 窗口 2：探针仍在跨窗口运行（期间未重复 begin）→ 同样 skipped
+    await reconciler.tick(false);
+    // 窗口 3：探针在本窗口内结束并落 1 笔转发 usage → 仍属重叠窗口 skipped
+    reconciler.recordCompletion(USAGE);
+    reconciler.endExternalProbe();
+    await reconciler.tick(false);
+    // 窗口 4：完全干净 → 恢复 ratio=1
+    reconciler.recordCompletion(USAGE);
+    await reconciler.tick(false);
+
+    const entries = await readReconcileEntries(harness);
+    assert.equal(entries.length, 4, '含探针的空转发窗口也应落 skipped 事件，不静默吞掉');
+    assert.deepEqual(
+      entries.map((e) => e.verdict),
+      ['skipped', 'skipped', 'skipped', 'ok'],
+    );
+    assert.deepEqual(
+      entries.map((e) => e.ratio),
+      [null, null, null, 1],
+    );
+  } finally {
+    harness.cleanup();
+  }
+});
+
+
+test('guard reconcile：周期 tick 在途时 final=true 末次结算必须等待其后执行，不丢末次窗口也不晚于 flush 落账', async () => {
+  const dir = makeTempDir();
+  const journal = new JournalWriter(dir);
+  try {
+    const secondQueryGate: { release?: (value: BalanceReading) => void } = {};
+    let queryCalls = 0;
+    const settledMessages: string[] = [];
+    const reconciler = new Reconciler({
+      baseUrl: 'https://relay.example.com/v1',
+      apiKey: 'test-key',
+      prices: PRICES,
+      intervalMs: 60000,
+      journal,
+      queryBalance: () => {
+        queryCalls += 1;
+        if (queryCalls === 1) return Promise.resolve(spent(0)); // initialize 基线
+        if (queryCalls === 2) {
+          return new Promise<BalanceReading>((resolve) => {
+            secondQueryGate.release = resolve;
+          });
+        }
+        return Promise.resolve(spent(UNIT_COST)); // 末次结算余额读数
+      },
+      onSummary: () => undefined,
+      onAlert: () => undefined,
+      onSettled: (entry) => {
+        settledMessages.push(entry.message);
+      },
+    });
+    await reconciler.initialize();
+    reconciler.recordCompletion(USAGE);
+
+    const periodic = reconciler.tick(false);
+    assert.equal(queryCalls, 2);
+
+    let finalDone = false;
+    const finalTick = reconciler.tick(true).then(() => {
+      finalDone = true;
+    });
+    // 非 final 重入仍立即跳过、不再触发余额查询
+    await reconciler.tick(false);
+    assert.equal(queryCalls, 2);
+    // 在途 tick 尚未结束时 final=true 不得提前返回
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(finalDone, false, '末次结算不得在在途周期 tick 未完成时提前完成');
+    assert.equal(queryCalls, 2, '在途周期 tick 未完成前不得并发发起末次余额查询');
+
+    assert.ok(secondQueryGate.release, 'expected pending query resolver');
+    secondQueryGate.release(spent(UNIT_COST)); // 周期窗口 spendDelta = UNIT_COST、cost = UNIT_COST → ratio 1
+    await Promise.all([periodic, finalTick]);
+    assert.equal(finalDone, true);
+    assert.equal(queryCalls, 3);
+    assert.equal(settledMessages.length, 2, '周期窗口与末次窗口都必须各结算一次（旧实现 final 被吞只结算一次）');
+    assert.match(settledMessages[0] ?? '', /正常带宽/);
+
+    await journal.flush();
+    const lines = readdirSync(dir)
+      .flatMap((f) => readFileSync(join(dir, f), 'utf8').split('\n'))
+      .filter((l) => l.length > 0)
+      .map((l) => JSON.parse(l) as JournalEntry)
+      .filter((e): e is ReconcileEntry => e.type === 'reconcile');
+    assert.equal(lines.length, 2, 'flush 时两窗口对账行都已在 journal 写链中，无 flush 后补写');
+    assert.equal(lines[0]?.ratio, 1);
+    assert.equal(lines[1]?.balanceBefore?.value, lines[0]?.balanceAfter?.value, '末次窗口基线必须承接上一窗口 roll 后的读数');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

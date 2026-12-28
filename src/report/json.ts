@@ -36,6 +36,7 @@ function serializeEvidenceRecord(record: EvidenceRecord): Record<string, unknown
       logprobs: record.response.logprobs ?? null,
       textPreview: record.response.textPreview,
       textChars: record.response.textChars,
+      reasoningChars: record.response.reasoningChars,
       usage: serializeUsage(record.response.usage),
       usageRejected: record.response.usageRejected ?? null,
       attempts: record.response.attempts,

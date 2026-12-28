@@ -20,7 +20,7 @@ import { createServer, request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { existsSync, realpathSync } from 'node:fs';
 import { basename, isAbsolute, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -61,6 +61,16 @@ const POST_ONLY_ENDPOINTS = new Set(['/api/key', '/api/key/clear', '/api/reports
 function isPositiveIntStr(raw) {
   return /^\d+$/.test(raw) && Number.isSafeInteger(Number(raw)) && Number(raw) >= 1;
 }
+/** 与 src/probes/logprob.ts canonicalModel 同口径：归一前缀/大小写/`._` 分隔符，日期钉版仍区分。 */
+export function canonicalModelName(model) {
+  return String(model)
+    .trim()
+    .toLowerCase()
+    .replace(/^(?:[a-z0-9][\w.-]*\/)+/, '')
+    .replace(/[._]/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '');
+}
 function isPositiveNumberStr(raw) {
   if (!/^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/.test(raw)) return false;
   const value = Number(raw);
@@ -85,7 +95,9 @@ export function redactUrl(raw) {
   const value = String(raw);
   const fallback = () => {
     const cut = value.split(/[?#]/)[0] ?? value;
-    return cut.replace(/^([a-zA-Z][\w+.-]*:\/\/)[^/@]*@/, '$1');
+    return cut
+      .replace(/^(\s*[a-zA-Z][\w+.-]*:\/\/)[^/@]*@/, '$1')
+      .replace(/sk-[A-Za-z0-9_-]{6,}/g, 'sk-***');
   };
   let text;
   try {
@@ -97,6 +109,15 @@ export function redactUrl(raw) {
     return fallback();
   }
   return text.replace(/sk-[A-Za-z0-9_-]{6,}/g, 'sk-***');
+}
+
+/**
+ * 原始串的 authority 里是否出现 `@`（与 src/cli.ts hasUserinfoAuthority 同口径）：
+ * 覆盖 `https://@host`、`https://:@host` 这类解析后 username/password 均为空的空 userinfo。
+ */
+function hasUserinfoAuthority(raw) {
+  const authority = /^[a-zA-Z][\w+.-]*:\/\/([^/?#]*)/.exec(String(raw).trimStart())?.[1] ?? '';
+  return authority.includes('@');
 }
 
 function validateBaseUrl(raw) {
@@ -112,6 +133,21 @@ function validateBaseUrl(raw) {
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     return bad(`baseUrl 协议必须为 http/https：收到值 ${JSON.stringify(redactUrl(value))}。示例：https://relay.example.com/v1`);
+  }
+  // 带 query/fragment/userinfo 的 baseUrl：query/fragment 拼上 /chat/completions 会得到
+  // `…/v1?key=sk-xxx/chat/completions`（路径错、凭据还会进日志与报告），userinfo 凭据会随 baseUrl 进入请求链与回显
+  // （fetch 对带凭据 URL 直接报错）：与 CLI/guard 同口径直接拒绝，凭证一律走 key 字段/环境变量。
+  // 空 `?`/`#` 解析后 search/hash 为空串，故按原串判断。先判 query/fragment 再判 userinfo（两者同现时保留 query 口径文案）。
+  if (parsed.search !== '' || parsed.hash !== '' || value.includes('?') || value.includes('#')) {
+    return bad(
+      `baseUrl 不得携带 query 或 fragment（凭证请走页面 key 字段或环境变量 MODEL_XRAY_KEY）：收到值 ${JSON.stringify(redactUrl(value))}。示例：https://relay.example.com/v1`,
+    );
+  }
+  // 文案里不写 `user:pass` 字面量：回显断言与外部消费方按「不得出现 user:pass」检查凭据泄露。
+  if (parsed.username !== '' || parsed.password !== '' || hasUserinfoAuthority(value)) {
+    return bad(
+      `baseUrl 不得携带 userinfo（用户名/密码 @host）（凭证请走页面 key 字段或环境变量 MODEL_XRAY_KEY）：收到值 ${JSON.stringify(redactUrl(value))}。示例：https://relay.example.com/v1`,
+    );
   }
   return { ok: true, value };
 }
@@ -188,13 +224,24 @@ function createLineCollector(push, secrets) {
   };
 }
 
-function parseReportPaths(lines, dryRun) {
+export function parseReportPaths(lines, dryRun) {
   if (dryRun) return null;
   const paths = { markdownPath: null, htmlPath: null, jsonPath: null, baselinePath: null };
+  // 只认「报告已写入：」标记之后的缩进路径行（CLI 固定两格缩进 + 绝对路径，路径本身可能含空格，
+  // 如 C:\Users\John Doe\...）：旧实现用 ^[^\s]+\.(json|md|html)$ 逐行匹配，含空格路径整行失配，
+  // 且任意单 token 的 .md/.json/.html 日志行都会被误认成报告路径。
+  let inReportBlock = false;
   for (const line of lines) {
-    const match = line.match(/^\s*([^\s]+\.(?:json|md|html))\s*$/);
+    if (/^\s*报告已写入：\s*$/.test(line)) {
+      inReportBlock = true;
+      continue;
+    }
+    if (!inReportBlock) continue;
+    const match = line.match(/^\s{2,}(\S.*?\.(?:json|md|html))\s*$/);
     if (match === null) continue;
-    const file = match[1].replaceAll('\\', '/');
+    const file = match[1].trim().replaceAll('\\', '/');
+    // 只接受绝对路径（writeReports 用 resolve(outDir) 产出绝对路径），避免把日志片段当报告路径。
+    if (!/^(?:[A-Za-z]:)?\//.test(file)) continue;
     if (paths.baselinePath === null && /baseline-[^/]+\.json$/.test(file)) {
       paths.baselinePath = file;
     } else if (paths.markdownPath === null && file.endsWith('.md')) {
@@ -455,10 +502,36 @@ export async function createConsoleServer(options = {}) {
       sendError(res, 404, `不支持的报告文件类型：${ext}（白名单：${[...REPORT_EXT_WHITELIST].join(' ')}）。`);
       return;
     }
+    // 符号链接兜底：词法路径检查看不出仓库内链接指向仓库外/非报告文件，realpath 后按同一口径再判一次。
+    let realFile;
+    try {
+      realFile = await realpath(file);
+    } catch {
+      sendError(res, 404, '未找到该报告文件。');
+      return;
+    }
+    const relRealRepo = relative(repoRoot, realFile);
+    if (relRealRepo === '' || relRealRepo.startsWith('..') || isAbsolute(relRealRepo)) {
+      sendError(res, 404, '报告文件路径越出仓库范围。');
+      return;
+    }
+    const relRealReports = relative(reportsRoot, realFile);
+    const insideRealReports =
+      relRealReports !== '' && !relRealReports.startsWith('..') && !isAbsolute(relRealReports);
+    if (!insideRealReports && !/^(report|baseline)-.+\./i.test(basename(realFile))) {
+      sendError(res, 404, '仅提供报告文件（reports/ 下或 report-/baseline- 命名）。');
+      return;
+    }
+    const realDotAt = realFile.lastIndexOf('.');
+    const realExt = realDotAt === -1 ? '' : realFile.slice(realDotAt).toLowerCase();
+    if (!REPORT_EXT_WHITELIST.has(realExt)) {
+      sendError(res, 404, `不支持的报告文件类型：${realExt}（白名单：${[...REPORT_EXT_WHITELIST].join(' ')}）。`);
+      return;
+    }
     // 先 stat 再读：报告文件可能被放到几百 MB（异常日志/超大题集），整份读进内存会拖垮控制台。
     let info;
     try {
-      info = await stat(file);
+      info = await stat(realFile);
     } catch {
       sendError(res, 404, '未找到该报告文件。');
       return;
@@ -477,7 +550,7 @@ export async function createConsoleServer(options = {}) {
     }
     let content;
     try {
-      content = await readFile(file);
+      content = await readFile(realFile);
     } catch {
       sendError(res, 404, '未找到该报告文件。');
       return;
@@ -763,20 +836,119 @@ export async function createConsoleServer(options = {}) {
       args.push('--read-balance');
     }
     const qualitySamplesInput = body.qualitySamples;
-    const qualitySamples = typeof qualitySamplesInput === 'string' ? qualitySamplesInput.trim() : '';
-    if (qualitySamples === '' && qualitySamplesInput !== undefined && qualitySamplesInput !== null) {
-      throw new Error(
-        `quality-samples 必须是 1-5 的整数。收到：${JSON.stringify(qualitySamplesInput)}。示例：3`,
-      );
-    }
-    if (qualitySamples !== '') {
-      if (!/^[1-5]$/.test(qualitySamples)) {
+    let qualitySamples = '';
+    if (qualitySamplesInput !== undefined && qualitySamplesInput !== null) {
+      if (typeof qualitySamplesInput !== 'string') {
+        throw new Error(
+          `quality-samples 必须是 1-5 的整数。收到：${JSON.stringify(qualitySamplesInput)}。示例：3`,
+        );
+      }
+      qualitySamples = qualitySamplesInput.trim();
+      if (qualitySamples !== '' && !/^[1-5]$/.test(qualitySamples)) {
         throw new Error(
           `quality-samples 必须是 1-5 的整数。收到：${JSON.stringify(qualitySamples)}。示例：3`,
         );
       }
-      args.push('--quality-samples', qualitySamples);
     }
+    if (qualitySamples !== '') args.push('--quality-samples', qualitySamples);
+    const referenceBaseUrlInput = body.referenceBaseUrl;
+    let referenceBaseUrl = '';
+    if (referenceBaseUrlInput !== undefined && referenceBaseUrlInput !== null) {
+      if (typeof referenceBaseUrlInput !== 'string') {
+        throw new Error(
+          `reference-base-url 不是合法 URL。收到：${JSON.stringify(referenceBaseUrlInput)}。示例：https://api.openai.com/v1`,
+        );
+      }
+      referenceBaseUrl = referenceBaseUrlInput.trim();
+    }
+    const referenceModelInput = body.referenceModel;
+    let referenceModel = '';
+    if (referenceModelInput !== undefined && referenceModelInput !== null) {
+      if (typeof referenceModelInput !== 'string') {
+        throw new Error(
+          `reference-model 必须是字符串。收到：${JSON.stringify(referenceModelInput)}。示例：gpt-4o`,
+        );
+      }
+      referenceModel = referenceModelInput.trim();
+    }
+    const fingerprint = body.fingerprint === true;
+    const fingerprintSamplesInput = body.fingerprintSamples;
+    let fingerprintSamples = '';
+    if (fingerprintSamplesInput !== undefined && fingerprintSamplesInput !== null) {
+      if (typeof fingerprintSamplesInput !== 'string') {
+        throw new Error(
+          `fingerprint-samples 必须是 20-400 的整数。收到：${JSON.stringify(fingerprintSamplesInput)}。示例：64`,
+        );
+      }
+      fingerprintSamples = fingerprintSamplesInput.trim();
+      if (
+        fingerprintSamples !== '' &&
+        (!/^[+-]?\d+$/.test(fingerprintSamples) ||
+          !Number.isSafeInteger(Number(fingerprintSamples)) ||
+          Number(fingerprintSamples) < 20 ||
+          Number(fingerprintSamples) > 400)
+      ) {
+        throw new Error(
+          `fingerprint-samples 必须是 20-400 的整数。收到：${JSON.stringify(fingerprintSamples)}。示例：64`,
+        );
+      }
+    }
+    if (referenceBaseUrl === '') {
+      if (referenceModel !== '' || fingerprint || fingerprintSamples !== '') {
+        throw new Error(
+          'reference-base-url 不能为空；referenceModel / fingerprint / fingerprintSamples 必须与参考端点成组出现。示例：referenceBaseUrl=https://api.openai.com/v1, referenceModel=gpt-4o, fingerprint=true',
+        );
+      }
+    } else {
+      let parsedReference = null;
+      try {
+        parsedReference = new URL(referenceBaseUrl);
+      } catch {
+        throw new Error(
+          `reference-base-url 不是合法 URL。收到：${JSON.stringify(redactUrl(referenceBaseUrl))}。示例：https://api.openai.com/v1`,
+        );
+      }
+      if (parsedReference.protocol !== 'http:' && parsedReference.protocol !== 'https:') {
+        throw new Error(
+          `reference-base-url 协议必须是 http/https。收到：${JSON.stringify(redactUrl(referenceBaseUrl))}。示例：https://api.openai.com/v1`,
+        );
+      }
+      if (
+        parsedReference.search !== '' ||
+        parsedReference.hash !== '' ||
+        referenceBaseUrl.includes('?') ||
+        referenceBaseUrl.includes('#')
+      ) {
+        throw new Error(
+          `reference-base-url 不得携带 query 或 fragment（凭证请走环境变量 MODEL_XRAY_REFERENCE_KEY）。收到：${JSON.stringify(redactUrl(referenceBaseUrl))}。示例：https://api.openai.com/v1`,
+        );
+      }
+      if (parsedReference.username !== '' || parsedReference.password !== '' || hasUserinfoAuthority(referenceBaseUrl)) {
+        throw new Error(
+          `reference-base-url 不得携带 userinfo（用户名/密码 @host）（凭证请走环境变量 MODEL_XRAY_REFERENCE_KEY）。收到：${JSON.stringify(redactUrl(referenceBaseUrl))}。示例：https://api.openai.com/v1`,
+        );
+      }
+      args.push('--reference-base-url', referenceBaseUrl);
+      if (referenceModel !== '') args.push('--reference-model', referenceModel);
+    }
+    if (fingerprintSamples !== '' && !fingerprint) {
+      throw new Error(
+        'fingerprint-samples 必须与 fingerprint 一起使用。示例：fingerprint=true, fingerprintSamples=64, referenceBaseUrl=https://api.openai.com/v1',
+      );
+    }
+    if (fingerprint) {
+      const mainModel = String(body.model ?? '').trim();
+      const effectiveReferenceModel = referenceModel === '' ? mainModel : referenceModel;
+      const mainCanonical = canonicalModelName(mainModel);
+      const refCanonical = canonicalModelName(effectiveReferenceModel);
+      if (mainCanonical === '' || refCanonical === '' || mainCanonical !== refCanonical) {
+        throw new Error(
+          `fingerprint 要求参考端点与请求模型为同一模型：收到 model=${JSON.stringify(mainModel)}、referenceModel=${JSON.stringify(effectiveReferenceModel)}（规范化后不一致或为空）。示例：model=gpt-4o, referenceModel=gpt-4o（或 openai/gpt-4o 等仅前缀/大小写/分隔符差异的同一模型名；日期钉版如 gpt-4o-2024-08-06 视为不同模型会被拒绝）`,
+        );
+      }
+    }
+    if (fingerprint) args.push('--fingerprint');
+    if (fingerprintSamples !== '') args.push('--fingerprint-samples', fingerprintSamples);
     if (body.deep === true) args.push('--deep');
     if (body.dryRun === true) args.push('--dry-run');
     else args.push('--yes');
@@ -795,7 +967,11 @@ export async function createConsoleServer(options = {}) {
       child: null,
     };
     state.job = job;
-    const secrets = [effectiveKey() ?? '', String(body.key ?? '')].filter((s) => s !== '');
+    const secrets = [
+      effectiveKey() ?? '',
+      String(body.key ?? ''),
+      process.env.MODEL_XRAY_REFERENCE_KEY ?? '',
+    ].filter((s) => s !== '');
     // 总字符上限：行数上限（25000）乘单行上限（16KB）最坏可达 400MB，
     // 一个不正常的子进程就能把控制台内存吃光——超限后只保留一行终止说明，不再收。
     const MAX_LOG_TOTAL_CHARS = 4 * 1024 * 1024;
@@ -1498,9 +1674,6 @@ export async function createConsoleServer(options = {}) {
             return;
           }
           body.model = body.model.trim();
-          if (typeof body.key === 'string' && body.key.trim() !== '') {
-            state.sessionKey = body.key.trim();
-          }
           if (state.job !== null && state.job.status === 'running') {
             sendError(res, 409, '已有一个检测任务在运行；请等当前任务完成后再发起（一次仅允许一个任务）。');
             return;
@@ -1508,6 +1681,9 @@ export async function createConsoleServer(options = {}) {
           try {
             // 先做参数校验/组装：非法参数直接 400（含收到值与示例），不进入任务生命周期
             const args = buildTestArgs(body);
+            if (typeof body.key === 'string' && body.key.trim() !== '') {
+              state.sessionKey = body.key.trim();
+            }
             const job = startTestJob(body, args);
             send(res, 200, { id: job.id });
           } catch (error) {

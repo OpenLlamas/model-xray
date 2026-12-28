@@ -233,6 +233,11 @@ button.armed:hover { border-color: #f0b64d; background: #2c2618; color: #ffe3a8;
         <div class="row"><div><label for="f-http-retries">网关拒绝重试次数（429/5xx，可选）</label><input id="f-http-retries" type="text" inputmode="numeric" placeholder="默认 2，0-6"></div><div></div></div>
         <div class="row"><div><label for="f-out">报告目录</label><input id="f-out" type="text" placeholder="reports"></div><div><label for="f-baseline">对照基线（可选）</label><input id="f-baseline" type="text" placeholder="reports/baseline-xxx.json"></div></div>
         <div class="row"><div><label for="f-quality-samples">质量题集轮数（1-5，可选）</label><input id="f-quality-samples" type="text" inputmode="numeric" placeholder="例如 3；留空默认 1，增强样本默认 3"></div><div></div></div>
+        <fieldset class="optional"><legend>专业统计指纹 · 可选（需同模型参考端点）</legend>
+          <div class="hints">配置同模型参考端点后，会启用质量逐样本配对与 tokenizer / logprob 首 token 指纹；勾选「专业统计指纹」再加做随机数 1..100 分布 JSD 置换检验（默认 64 样本/侧，每样本 = 主/参考各 1 次请求，真实计费；可先勾选「仅预演」预估）。参考端点密钥不进入页面与命令串：请在启动控制台的终端设置环境变量 <code>MODEL_XRAY_REFERENCE_KEY</code>，由服务端注入子进程；未设置时实际运行会以 exit 2 失败并提示。</div>
+          <div class="row"><div><label for="f-reference-base-url">参考端点 Base URL（同模型）</label><input id="f-reference-base-url" type="text" placeholder="https://api.openai.com/v1"></div><div><label for="f-reference-model">参考模型 ID（可选，留空与模型 ID 相同）</label><input id="f-reference-model" type="text" placeholder="gpt-4o"></div></div>
+          <div class="row"><div><label for="f-fingerprint-samples">随机样本数（20-400，可选）</label><input id="f-fingerprint-samples" type="text" inputmode="numeric" placeholder="默认 64；范围 20-400"></div><div><label>指纹选项</label><div class="checks"><label><input id="f-fingerprint" type="checkbox">启用专业统计指纹（--fingerprint）</label></div></div></div>
+        </fieldset>
         <div class="checks"><label><input id="f-deep" type="checkbox">增强样本（耗时和费用更高）</label><label><input id="f-dry-run" type="checkbox">仅预演，不发送请求</label></div>
         <button id="btn-run" class="primary" type="button"><span id="run-button-label">开始检测</span> <span aria-hidden="true">→</span></button>
         <div id="run-error" class="error" hidden></div><div id="run-banner" hidden></div>

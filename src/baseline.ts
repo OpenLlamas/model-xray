@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { PRICING_SOURCES, type PricingSource } from './pricing.js';
+import { fisherExactLowerTail } from './stats.js';
 import type { DeclaredPricingSnapshot, DeclaredPricingSnapshotModel, ProbeId, ProbeOutcome } from './types.js';
 
 export interface BaselineFile {
@@ -40,9 +41,10 @@ export const DRIFT_QUALITY_FAIL = 0.3;
 export const DRIFT_BILLING_ABS = 0.05;
 export const DRIFT_BILLING_REL = 0.2;
 /**
- * 阈值比较的浮点容忍：0.9 - 0.6 = 0.30000000000000004，数学上恰好 30% 的降幅
- * 若按裸 `> 0.3` 比较会被浮点噪声顶进 fail 硬阈值（封顶 30），制造一次「疑似降智」误报。
- * 这里给所有阈值比较统一加 1e-9 容忍：恰好等于阈值按「未超过」处理，与文案一致。
+ * 质量降幅阈值的浮点容忍：
+ * - WARN 用 `+EPS`：恰好 15% 按「未超过」处理，避免浮点噪声把边界样本推进告警；
+ * - FAIL 同样用 `+EPS`：恰好 30% 只判 warn，fail 要求严格超过 30%，避免浮点噪声改写档位；
+ * 两者最终都要过 Fisher 精确检验（p≤0.10 / p≤0.01），容差只处理阈值边界，不替代显著性。
  */
 export const DRIFT_EPS = 1e-9;
 
@@ -415,6 +417,20 @@ function shortJson(value: unknown): string {
   return text.length > 60 ? `${text.slice(0, 60)}…` : text;
 }
 
+const QUALITY_COUNT_EPS = 1e-6;
+
+/**
+ * 质量计数自洽性：accuracy 必须能由 mainCorrect/mainTotal 复算，且计数为合法整数。
+ * 旧基线里 accuracy 与计数不一致（如按 12 题四舍五入）时，不能拿它做 Fisher 配对，
+ * 否则显著性检验的输入本身是伪造的。
+ */
+function qualityCountsConsistent(q: NonNullable<BaselineFile['quality']>): boolean {
+  if (!Number.isFinite(q.accuracy)) return false;
+  if (!Number.isInteger(q.mainCorrect) || !Number.isInteger(q.mainTotal)) return false;
+  if (q.mainTotal <= 0 || q.mainCorrect < 0 || q.mainCorrect > q.mainTotal) return false;
+  return Math.abs(q.accuracy - q.mainCorrect / q.mainTotal) <= QUALITY_COUNT_EPS;
+}
+
 /**
  * 对比新旧基线，产出漂移项。seed 不同时跳过 quality 对比（题集不同），
  * identity/capability/billing 照常；其余不可比情形整体跳过。
@@ -477,30 +493,49 @@ export function diffBaseline(oldBaseline: BaselineFile, current: BaselineFile): 
       notes.push(
         `基线质量题集轮数与本次不同（基线 ${oldBaseline.quality.samples ?? 1} 轮 vs 本次 ${current.quality.samples ?? 1} 轮），题面与样本量不可比，质量漂移对比已跳过；建议以相同 --quality-samples 重建基线。`,
       );
+    } else if (!qualityCountsConsistent(oldBaseline.quality) || !qualityCountsConsistent(current.quality)) {
+      notes.push(
+        '基线或本次质量计数不自洽（accuracy 与 mainCorrect/mainTotal 不一致，或计数非法），质量漂移对比已跳过；建议用一次正常跑批重建基线。',
+      );
     } else {
       const from = percent(oldBaseline.quality.accuracy);
       const to = percent(current.quality.accuracy);
       // 只对「变差」扣分；用 |Δ| 会把「变好」也判成疑似降智（实测 0/12 → 12/12 被封顶 30、总分 45）
       const drop = oldBaseline.quality.accuracy - current.quality.accuracy;
       const rise = -drop;
-      if (oldBaseline.quality.mainTotal > 0 && oldBaseline.quality.accuracy === 0) {
+      if (oldBaseline.quality.mainCorrect === 0) {
         notes.push(`基线质量为 0/${oldBaseline.quality.mainTotal}（疑似失败跑批或上游故障），质量漂移判据不可靠，已跳过该项对比（本次 ${to}）；建议用一次正常跑批重新生成基线。`);
       } else if (rise > DRIFT_QUALITY_FAIL + DRIFT_EPS) {
         notes.push(`质量首答准确率上升 ${percent(rise)}（${from} → ${to}），不视为降智、不扣分；疑似上游恢复或换成更强模型，可按需人工确认。`);
-      } else if (drop > DRIFT_QUALITY_FAIL + DRIFT_EPS) {
-        items.push({
-          probeId: 'quality',
-          level: 'fail',
-          cap: 30,
-          message: `质量首答准确率下降 ${percent(drop)}（${from} → ${to}），超过 ${percent(DRIFT_QUALITY_FAIL)} 阈值，疑似降智或换模型`,
-        });
-      } else if (drop > DRIFT_QUALITY_WARN + DRIFT_EPS) {
-        items.push({
-          probeId: 'quality',
-          level: 'warn',
-          cap: 70,
-          message: `质量首答准确率下降 ${percent(drop)}（${from} → ${to}），超过 ${percent(DRIFT_QUALITY_WARN)} 关注阈值`,
-        });
+      } else {
+        const p = fisherExactLowerTail(
+          oldBaseline.quality.mainCorrect,
+          oldBaseline.quality.mainTotal,
+          current.quality.mainCorrect,
+          current.quality.mainTotal,
+        );
+        const failEffect = drop > DRIFT_QUALITY_FAIL + DRIFT_EPS && p <= 0.01;
+        const warnEffect = drop > DRIFT_QUALITY_WARN + DRIFT_EPS && p <= 0.1;
+        if (failEffect) {
+          items.push({
+            probeId: 'quality',
+            level: 'fail',
+            cap: 30,
+            message: `质量首答准确率下降 ${percent(drop)}（${from} → ${to}），降幅超过 ${percent(DRIFT_QUALITY_FAIL)} 且 Fisher 单侧精确检验 p=${formatP(p)} ≤ 0.01（显著），疑似降智或换模型`,
+          });
+        } else if (warnEffect) {
+          const downgraded = drop > DRIFT_QUALITY_FAIL + DRIFT_EPS;
+          items.push({
+            probeId: 'quality',
+            level: 'warn',
+            cap: 70,
+            message: `质量首答准确率下降 ${percent(drop)}（${from} → ${to}），超过 ${percent(DRIFT_QUALITY_WARN)} 关注阈值，Fisher 单侧精确检验 p=${formatP(p)} ≤ 0.10；${downgraded ? '降幅虽超过 30%，但未达 fail 级显著性（p≤0.01）' : '降幅未严格超过 30% 的 fail 阈值'}，仅警告封顶 70`,
+          });
+        } else if (drop > DRIFT_QUALITY_WARN + DRIFT_EPS) {
+          notes.push(
+            `质量首答准确率下降 ${percent(drop)}（${from} → ${to}），但 Fisher 单侧精确检验 p=${formatP(p)} 未达统计显著性（p>0.10），不扣分；建议扩样后复测。`,
+          );
+        }
       }
     }
   }
@@ -577,6 +612,10 @@ export function diffBaseline(oldBaseline: BaselineFile, current: BaselineFile): 
   }
 
   return { comparable: true, skipReason: null, items, notes };
+}
+
+function formatP(p: number): string {
+  return p < 0.0001 ? '<0.0001' : p.toFixed(4);
 }
 
 function percent(value: number): string {

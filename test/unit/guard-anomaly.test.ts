@@ -1,6 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildAnomalies, composeUpstreamUrl, stripHopHeaders, validateRequestTarget, ByteLineScanner } from '../../src/guard/server.js';
+import {
+  buildAnomalies,
+  boundObservedField,
+  composeUpstreamUrl,
+  sanitizeTargetEcho,
+  stripHopHeaders,
+  stripInboundCredentialHeaders,
+  validateRequestTarget,
+  ByteLineScanner,
+} from '../../src/guard/server.js';
 import { validateUsage } from '../../src/sse.js';
 
 function anomalyInput(overrides: Partial<Parameters<typeof buildAnomalies>[0]> = {}): Parameters<typeof buildAnomalies>[0] {
@@ -137,6 +146,65 @@ test('guard 请求目标校验：相对路径放行，绝对 URI / //host / 穿�
   assert.equal(rawControl.status, 400);
 });
 
+test('guard 请求目标校验：fragment 与 query 一样被剥离（不得进入 path/深检判定）', () => {
+  const withFragment = validateRequestTarget('/v1/chat/completions#key=sk-SECRET123456');
+  assert.ok(withFragment.ok);
+  assert.equal(withFragment.path, '/v1/chat/completions');
+  const fragmentBeforeQuery = validateRequestTarget('/v1/chat/completions#x?y=1');
+  assert.ok(fragmentBeforeQuery.ok);
+  assert.equal(fragmentBeforeQuery.path, '/v1/chat/completions');
+  assert.equal(composeUpstreamUrl('https://x.com/v1', '/v1/chat/completions#key=sk-SECRET123456'), 'https://x.com/v1/chat/completions');
+  assert.equal(composeUpstreamUrl('https://x.com/v1', '/v1/chat/completions?a=1#frag'), 'https://x.com/v1/chat/completions?a=1');
+  assert.equal(composeUpstreamUrl('https://x.com', 'http://evil.com/a?b=1#frag'), 'https://x.com/a?b=1');
+  assert.equal(composeUpstreamUrl('x.com/v1', '/v1/chat#frag'), 'x.com/v1/v1/chat');
+});
+
+test('guard 目标回显脱敏：绝对 URI/userinfo/query/fragment/sk- 形态均不得回显', () => {
+  const absolute = sanitizeTargetEcho('http://user:pass@evil.example/v1?api_key=sk-abcdef123456');
+  assert.equal(absolute, 'http://evil.example/v1');
+  const protocolRelative = sanitizeTargetEcho('//user:pass@evil.example/v1?key=1');
+  assert.equal(protocolRelative, '//evil.example/v1');
+  const pathSecret = sanitizeTargetEcho('/v1/sk-abcdef123456/../secret?token=abc');
+  assert.equal(pathSecret, '/v1/sk-***/../secret');
+  const fragmentSecret = sanitizeTargetEcho('/v1/chat#key=sk-abcdef123456');
+  assert.equal(fragmentSecret, '/v1/chat');
+});
+
+test('guard 入站凭证头剥离：authorization/cookie/api-key/auth-token 不转发，普通头保留', () => {
+  const headers = stripInboundCredentialHeaders({
+    authorization: 'Bearer client-key',
+    cookie: 'session=SECRETCOOKIE',
+    'x-api-key': 'sk-client-header-key',
+    'api-key': 'sk-client-header-key2',
+    'openai-api-key': 'sk-client-header-key3',
+    'anthropic-api-key': 'sk-client-header-key4',
+    'x-auth-token': 'SECRET-AUTH-TOKEN',
+    'x-access-token': 'SECRET-ACCESS-TOKEN',
+    host: '127.0.0.1:9999',
+    expect: '100-continue',
+    'proxy-authorization': 'Bearer attacker-cred',
+    'content-type': 'application/json',
+    'x-request-id': 'keep-me',
+  });
+  for (const name of [
+    'authorization',
+    'cookie',
+    'x-api-key',
+    'api-key',
+    'openai-api-key',
+    'anthropic-api-key',
+    'x-auth-token',
+    'x-access-token',
+    'host',
+    'expect',
+    'proxy-authorization',
+  ]) {
+    assert.ok(!(name in headers), `${name} 应被剥离`);
+  }
+  assert.equal(headers['content-type'], 'application/json');
+  assert.equal(headers['x-request-id'], 'keep-me');
+});
+
 test('guard hop-by-hop 头剥离：标准 hop 头、connection 点名头、proxy-* 全剥；端到端头保留', () => {
   const stripped = stripHopHeaders({
     connection: 'keep-alive, x-custom',
@@ -212,4 +280,60 @@ test('guard composeUpstreamUrl：--base-url 路径与请求路径重复前缀自
   assert.equal(composeUpstreamUrl('x.com/v1', '/v1/chat'), 'x.com/v1/v1/chat');
   // 非 ASCII：base pathname 被 URL 编码后与原始请求路径不匹配 → 退化为直接拼接（仍产出可用 URL）
   assert.equal(composeUpstreamUrl('https://x.com/中文', '/中文/a'), 'https://x.com/%E4%B8%AD%E6%96%87/中文/a');
+});
+
+test('guard boundObservedField：上游可控的 model/finish_reason 进入状态前必须限长 200', () => {
+  assert.equal(boundObservedField(null), null);
+  assert.equal(boundObservedField('gpt-4o'), 'gpt-4o');
+  const exact = 'x'.repeat(200);
+  assert.equal(boundObservedField(exact), exact, '恰好 200 字符不得被截断');
+  const huge = 'y'.repeat(5000);
+  const bounded = boundObservedField(huge);
+  assert.equal(bounded?.length, 200);
+  assert.equal(bounded, 'y'.repeat(200));
+  // 截断后的值仍可安全进入异常文案（不得带省略号污染比较口径）
+  const anomalies = buildAnomalies({
+    modelReq: 'gpt-4o',
+    modelResp: bounded,
+    usage: null,
+    usageRejected: null,
+    finishReason: null,
+  });
+  assert.equal(anomalies.length, 1);
+  assert.equal(anomalies[0]?.code, 'model_mismatch');
+  assert.ok((anomalies[0]?.message ?? '').length < 400, '异常文案不得被 MB 级字段撑爆');
+});
+
+test('guard boundObservedField：截断点不得切断代理对（不得留下孤立高代理项）', () => {
+  // 199 个 a + 😀（代理对）：第 200 个 UTF-16 单元是高代理项，截断后必须回退一格
+  const value = `${'a'.repeat(199)}\u{1F600}${'b'.repeat(10)}`;
+  const bounded = boundObservedField(value);
+  assert.equal(bounded, 'a'.repeat(199), '切断代理对时须回退到代理对之前');
+  const last = bounded?.charCodeAt((bounded?.length ?? 1) - 1) ?? 0;
+  assert.ok(!(last >= 0xd800 && last <= 0xdbff), '结果不得以孤立高代理项结尾');
+  // 截断点落在代理对之后时正常保留
+  const aligned = `${'a'.repeat(198)}\u{1F600}${'b'.repeat(10)}`;
+  assert.equal(boundObservedField(aligned), `${'a'.repeat(198)}\u{1F600}`);
+});
+
+test('guard boundObservedField：上游可控字段中的运行期 key/sk- 形态在入状态前脱敏', () => {
+  const secret = 'sk-upstream-echo-SECRET';
+  assert.equal(boundObservedField(`model-${secret}`, [secret]), 'model-[redacted]');
+  assert.equal(boundObservedField('echo sk-abcdef123456 tail'), 'echo sk-*** tail');
+  assert.equal(boundObservedField('a'.repeat(190) + secret, [secret])?.length, 200);
+  assert.equal(boundObservedField(null, [secret]), null);
+});
+
+test('guard boundObservedField：剥离 C0/C1 控制字符防终端转义注入，保留脱敏与 200 字符限长', () => {
+  const stripped = boundObservedField('a\u001b[31mred\u0000b') ?? '';
+  assert.equal(stripped, 'a[31mredb');
+  assert.ok(!/[\u0000-\u001f\u007f-\u009f]/.test(stripped), `不得残留控制字符：${JSON.stringify(stripped)}`);
+  assert.ok(stripped.includes('a') && stripped.includes('red') && stripped.includes('b'));
+  assert.equal(boundObservedField('x\u009b31my'), 'x31my');
+  assert.equal(boundObservedField(null), null);
+  const secret = 'runtimePlainKeyNoPrefix987654';
+  assert.equal(boundObservedField(`model-${secret}`, [secret]), 'model-[redacted]');
+  assert.equal(boundObservedField(`\u001bmodel-${secret}-tail`, [secret]), 'model-[redacted]-tail');
+  assert.equal(boundObservedField('z'.repeat(400)), 'z'.repeat(200));
+  assert.equal(boundObservedField(`${'x'.repeat(199)}\u001b${'y'.repeat(50)}`), `${'x'.repeat(199)}y`);
 });

@@ -65,10 +65,13 @@ test('webui 接线：一次性检测表单字段进入 collectForm() 提交体',
   for (const field of [
     'f-base-url', 'f-model', 'f-claimed-context', 'f-price-input', 'f-price-output',
     'f-price-cached-read', 'f-price-threshold', 'f-price-input2', 'f-price-output2', 'f-price-cached-read2',
-    'f-seed', 'f-timeout', 'f-out', 'f-baseline', 'f-quality-samples', 'f-deep', 'f-dry-run', 'f-expect-',
+    'f-seed', 'f-timeout', 'f-out', 'f-baseline', 'f-quality-samples', 'f-reference-base-url',
+    'f-reference-model', 'f-fingerprint', 'f-fingerprint-samples', 'f-deep', 'f-dry-run', 'f-expect-',
   ]) {
     assert.ok(region.includes(field), `collectForm() 缺少字段 ${field}`);
   }
+  assert.ok(!html.includes('f-reference-api-key'), '参考端点 key 不得在页面提供输入框（只走服务端环境变量）');
+  assert.ok(!app.includes('--reference-api-key'), 'app.js 不得生成 --reference-api-key 参数（key 不进命令串）');
 });
 
 test('webui 接线：渠道表单字段进入提交体（协议透传 + 模型行与价格汇总 + allowPrivateUpstream 布尔透传）', () => {

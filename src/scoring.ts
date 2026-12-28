@@ -8,14 +8,15 @@ export const WEIGHTS: Record<ProbeId, number> = {
   context: 15,
   capability: 10,
   tokenizer: 5,
+  fingerprint: 5,
   // TTFT 仅观测，不参与总分；权重必须为 0，避免未来误接分数时把观测项算进可信度。
   ttft: 0,
   decoy: 0,
 };
 
-export const PROBE_ORDER: readonly ProbeId[] = ['identity', 'context', 'billing', 'capability', 'tokenizer', 'quality', 'ttft'];
+export const PROBE_ORDER: readonly ProbeId[] = ['identity', 'context', 'billing', 'capability', 'tokenizer', 'fingerprint', 'quality', 'ttft'];
 
-export const HARD_RED: ReadonlySet<ProbeId> = new Set<ProbeId>(['billing', 'capability', 'context', 'quality', 'tokenizer']);
+export const HARD_RED: ReadonlySet<ProbeId> = new Set<ProbeId>(['billing', 'capability', 'context', 'quality', 'tokenizer', 'fingerprint']);
 
 const HARD_RED_CAP = 45;
 
@@ -85,6 +86,7 @@ export function computeTotal(outcomes: readonly ProbeOutcome[], scope: ScoreScop
     if (id === 'capability') return capabilityInScope;
     return WEIGHTS[id] > 0;
   };
+  // fingerprint 同理：未启用时 runAudit 不会把其 outcome 传入 outcomes，因此 scores 不含它、权重分母保持 95。
   const scopedScores = scores.filter((s) => inScope(s.id));
 
   // Number.isFinite 守卫：NaN/Infinity 一旦混入按未判定处理（入 unscorable note），
@@ -96,9 +98,9 @@ export function computeTotal(outcomes: readonly ProbeOutcome[], scope: ScoreScop
 
   // 标称能力被证伪：capability findings 存在 fail 级异常（真实答错或端点明确拒绝）。
   // fail 只由实测证据产生（429/超时/5xx/starved 全走 warn/na），故此条件足以定「证伪」。
-  const capabilityFalsified = outcomes.some(
-    (o) => o.id === 'capability' && o.findings.some((f) => f.level === 'fail'),
-  );
+  const capabilityFalsified =
+    capabilityInScope &&
+    outcomes.some((o) => o.id === 'capability' && o.findings.some((f) => f.level === 'fail'));
 
   // 整体不通过（fail）只由两类实锤触发：计费维度 fail（倍率/计量造假、乱收费）、
   // 身份维度 fail（明显换壳：自述族矛盾、基线指纹漂移）。
@@ -158,10 +160,17 @@ export function computeTotal(outcomes: readonly ProbeOutcome[], scope: ScoreScop
   const logSum = scorable.reduce((acc, s) => acc + s.weight * Math.log(s.score as number), 0);
   let total = Math.exp(logSum / weightSum);
 
-  const hardRed = scorable.filter((s) => HARD_RED.has(s.id) && (s.score as number) < 40);
+  // 硬红线：fail 档位本身就是实锤定罪，不能靠「封顶后的 45 分」绕过低分兜底；
+  // 未定罪但分项分 <40 的低分同样触发。两类都只封顶总分，不改变 overall（overall=fail 仍只由 billing/identity fail 触发）。
+  const hardRed = scorable.filter(
+    (s) => HARD_RED.has(s.id) && (s.level === 'fail' || (s.score as number) < 40),
+  );
   if (hardRed.length > 0) {
     total = Math.min(total, HARD_RED_CAP);
-    notes.push(`硬红线触发（${hardRed.map((s) => s.id).join('、')} < 40），总分上限 ${HARD_RED_CAP}。`);
+    const reasons = hardRed.map(
+      (s) => `${s.id} ${s.level === 'fail' ? '档位 fail' : `分项分 ${s.score} < 40`}`,
+    );
+    notes.push(`硬红线触发（${reasons.join('、')}），总分上限 ${HARD_RED_CAP}。`);
   }
 
   // capability 被证伪罚：与硬红线并列生效（取 min，不抬分）。只压分数，不再触发整体不通过。

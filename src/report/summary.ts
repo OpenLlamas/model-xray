@@ -1,5 +1,14 @@
 import type { AuditReport } from '../types.js';
 
+/** 人读报告单条异常引用的证据 ID 上限：统计指纹单条 finding 可挂 140 条证据，全拼会刷屏；JSON 保留全量。 */
+export const MAX_EVIDENCE_REFS = 12;
+
+export function formatEvidenceRefs(ids: readonly string[]): string {
+  if (ids.length === 0) return '';
+  if (ids.length <= MAX_EVIDENCE_REFS) return ids.join(', ');
+  return `${ids.slice(0, MAX_EVIDENCE_REFS).join(', ')} …（共 ${ids.length} 条，完整列表见 JSON 报告）`;
+}
+
 export interface AnomalyLine {
   /** 所属探针 id（如 identity/capability） */
   probe: string;

@@ -15,6 +15,8 @@ import { probeBilling } from './probes/billing.js';
 import { probeCapability } from './probes/capability.js';
 import { probeQuality } from './probes/quality.js';
 import { probeTokenizer } from './probes/tokenizer.js';
+import { probeFingerprint } from './probes/fingerprint.js';
+import { clampFingerprintSamples } from './fingerprint-stats.js';
 import { probeTtft } from './probes/ttft.js';
 import { isBlankAnswer, isStarved } from './probes/starve.js';
 import type {
@@ -39,6 +41,7 @@ const PHASE_LABELS: Record<ProbeId | 'decoy', string> = {
   billing: '计量',
   capability: '能力',
   tokenizer: '分词指纹',
+  fingerprint: '统计指纹',
   decoy: '诱饵',
   quality: '质量',
   ttft: '首字时延',
@@ -47,6 +50,9 @@ const PHASE_LABELS: Record<ProbeId | 'decoy', string> = {
 function phaseHint(id: ProbeId, cfg: RunConfig): string {
   if (id === 'context') {
     return `（长上下文探针，单请求上限 ${Math.round(cfg.timeoutMs / 1000)}s；深度模式整体可能数分钟至数十分钟）`;
+  }
+  if (id === 'fingerprint') {
+    return `（opt-in 统计指纹：主/参考配对随机数采样 ${clampFingerprintSamples(cfg.fingerprintSamples)}×2 次 + logprob 指纹）`;
   }
   if (id === 'ttft') return '（串行 + 并发观测）';
   return '';
@@ -267,11 +273,23 @@ export async function runAudit(
   const billing = await runPhase('billing', () => probeBilling(ctx));
   const capability = await runPhase('capability', () => probeCapability(ctx));
   const tokenizer = await runPhase('tokenizer', () => probeTokenizer(ctx));
+  const fingerprint =
+    cfg.fingerprint === true ? await runPhase('fingerprint', () => probeFingerprint(ctx)) : null;
   const decoy = await runPhase('decoy', () => decoyProbe(ctx));
   const quality = await runPhase('quality', () => probeQuality(ctx));
   const ttft = await runPhase('ttft', () => probeTtft(ctx));
 
-  const outcomes = [identity, context, billing, capability, tokenizer, decoy, quality, ttft];
+  const outcomes = [
+    identity,
+    context,
+    billing,
+    capability,
+    tokenizer,
+    ...(fingerprint === null ? [] : [fingerprint]),
+    decoy,
+    quality,
+    ttft,
+  ];
 
   const notes = [
     `seed=${cfg.seed}：同一 seed 与同一端点可复现探针内容；真实模型输出仍可能因服务端非确定性略有波动。`,
@@ -279,12 +297,17 @@ export async function runAudit(
     'tokenizer 指纹仅在配置参考端点时判定；协议元数据只作辅助证据，不能单独证明模型身份。',
     '诱饵请求仅记录行为供人工复核。',
   ];
+  if (cfg.fingerprint === true) {
+    notes.push(
+      '专业统计指纹（fingerprint，opt-in）：随机数 1..100 分布十位桶/100 桶双分辨率 JSD 置换检验（超额效应量 + Holm 校正）+ logprob 首 token 分布/几何间隙 + 分半有向同期交互（主向正向显著才归责主端点，logprob 偏离不单独放行路由分裂）；行为显著且 logprob 同步偏离或前后半段独立复现才判 fail，单维度/中等只警告不定罪（warn 分项分仍参与总分），参考端点自身显著漂移导致参考基线不稳时不作裁决、不扣分（insufficient + warn 披露），解析率/样本不足才不扣分（推理截断 finish=length、空正文与 HTTP 请求失败按证据不足剔除，不计入分布；401/402/403/404 或配额耗尽首次即停、单侧连续失败达阈值即停止派发并披露失败数与首次错误）；temperature 被剥除或样本退化为单一取值时按采样污染只警告。',
+    );
+  }
   if (client.quotaExhausted?.() === true) {
     notes.push(
       `API key 配额耗尽（${client.quotaMessage?.() ?? 'quota exceeded'}）：审计已提前熔断${quotaSkipped.length > 0 ? `，跳过 ${quotaSkipped.length} 个维度（${quotaSkipped.join('、')}）` : ''}；已执行维度仅代表配额耗尽前的样本，请充值或更换 key 后复测。`,
     );
   }
-  // 参考端点证据只服务 tokenizer/quality 差分：不得计入主端点的网关诊断、失败归因与费用估算。
+  // 参考端点证据只服务 tokenizer/fingerprint/quality 差分：不得计入主端点的网关诊断、失败归因与费用估算。
   const mainEvidence = evidence.all().filter((record) => record.endpoint !== 'reference');
   notes.push(...gatewayDiagnosisNotes(outcomes, mainEvidence, cfg.model));
   // 运行级失败归因：N/M 笔请求被端点/网关拒绝等，让「为什么这么多未判定」一眼可读
@@ -494,19 +517,21 @@ export function totalAuditCostNote(outcomes: ProbeOutcome[], evidence: EvidenceR
  * 端点级诊断：把「大量 200 空正文」「回显模型与请求不一致」从分散的探针 finding 提升为报告级说明，
  * 直接回答「是我配置错了吗还是网关问题」。只依据 evidence 的客观字段，不做模型真伪断言。
  */
-function gatewayDiagnosisNotes(outcomes: ProbeOutcome[], evidence: EvidenceRecord[], model: string): string[] {
+export function gatewayDiagnosisNotes(outcomes: ProbeOutcome[], evidence: EvidenceRecord[], model: string): string[] {
   const notes: string[] = [];
   if (evidence.length === 0) return notes;
   const isEmptyResponse = (record: EvidenceRecord): boolean => {
     const response = record.response;
     if (response.status !== 200 || response.finishReason === 'length') return false;
-    return response.textChars === 0 && response.toolCallCount === 0;
+    // 纯推理响应（content 空但 reasoning_content 非空）不是「端点无产出」：按 reasoningChars 一并排除，
+    // 否则会把「有推理产出且已计费」误诊成「上游中转/网关没有产出内容」= 诬告。
+    return response.textChars === 0 && response.toolCallCount === 0 && response.reasoningChars === 0;
   };
   const empty = evidence.filter(isEmptyResponse);
   const firstEmpty = empty.filter((record) => !record.label.includes('(stream-retry@'));
   const fallbackAttempts = evidence.filter((record) => record.label.includes('(stream-retry@'));
   const fallbackUsable = fallbackAttempts.filter(
-    (record) => record.response.textChars > 0 || record.response.toolCallCount > 0,
+    (record) => record.response.textChars > 0 || record.response.toolCallCount > 0 || record.response.reasoningChars > 0,
   );
   if (firstEmpty.length >= 2) {
     const recovery =

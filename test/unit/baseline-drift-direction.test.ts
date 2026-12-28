@@ -74,18 +74,26 @@ test('质量漂移：小幅下降（100% → 90%）不扣分；（100% → 80%�
   assert.equal(item?.cap, 70);
 });
 
-test('阈值边界：恰好 30% 降幅（0.9 → 0.6）判 warn 封顶 70，不得因浮点噪声进 fail', () => {
-  // 0.9 - 0.6 = 0.30000000000000004 > 0.3，裸比较会误判 fail（红队审查 2026-10-18 实证）
+test('阈值边界：恰好 30% 只判 warn；显著性不足只披露；真正超过 30% 且显著才 fail', () => {
+  // 0.9 - 0.6 = 0.30000000000000004 > 0.3，裸比较会误判 fail（红队审查 2026-10-18 实证）。
   assert.ok(0.9 - 0.6 > 0.3, '前置断言：裸浮点比较确实越界，回归才有意义');
-  const item = diffBaseline(base(0.9, 9, 10), base(0.6, 6, 10)).items.find((i) => i.probeId === 'quality');
-  assert.equal(item?.level, 'warn');
-  assert.equal(item?.cap, 70);
+  // 小样本 9/10 → 6/10：效应量达到 30% 但 p≈0.1517，不显著 → 只 note。
+  const small = diffBaseline(base(0.9, 9, 10), base(0.6, 6, 10));
+  assert.equal(small.items.filter((i) => i.probeId === 'quality').length, 0);
+  assert.ok(small.notes.some((n) => n.includes('未达统计显著性')), JSON.stringify(small.notes));
+
+  // 大样本 90/100 → 60/100：p 显著，但降幅恰好 30% 未超过 30% 线 → warn cap 70。
+  const exact = diffBaseline(base(0.9, 90, 100), base(0.6, 60, 100)).items.find((i) => i.probeId === 'quality');
+  assert.equal(exact?.level, 'warn');
+  assert.equal(exact?.cap, 70);
+
   // 反向：恰好 30% 上升只披露 notes，不产出扣分项
   const rise = diffBaseline(base(0.6, 6, 10), base(0.9, 9, 10));
   assert.equal(rise.items.filter((i) => i.probeId === 'quality').length, 0);
   assert.equal(rise.notes.filter((n) => n.includes('上升')).length, 0);
-  // 超过阈值仍必须 fail（容忍不得变成漏报）
-  const realDrop = diffBaseline(base(0.9, 9, 10), base(0.5, 5, 10)).items.find((i) => i.probeId === 'quality');
+
+  // 超过阈值且显著才 fail（容忍不得变成漏报）
+  const realDrop = diffBaseline(base(0.9, 90, 100), base(0.59, 59, 100)).items.find((i) => i.probeId === 'quality');
   assert.equal(realDrop?.level, 'fail');
   assert.equal(realDrop?.cap, 30);
 });

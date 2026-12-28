@@ -151,3 +151,81 @@ test('logprob: OpenAI 形态中 token 的 logprob 为正数 → 不可信', () =
   assert.equal(extracted.trusted, false);
   assert.equal(extracted.position, null);
 });
+
+test('logprob: 首个非空白条目畸形时不得跳到后续 token（按不可信剔除）', () => {
+  const extracted = extractFirstTokenLogprob({
+    content: [
+      { token: ' ', logprob: -0.01, top_logprobs: [{ token: ' ', logprob: -0.01 }] },
+      { token: '42', logprob: null, top_logprobs: [{ token: '42', logprob: -0.2 }] },
+      { token: '43', logprob: -0.2, top_logprobs: [{ token: '43', logprob: -0.2 }] },
+    ],
+  });
+  assert.equal(extracted.position, null);
+  assert.equal(extracted.trusted, false);
+  assert.equal(extracted.reason, 'malformed_first_token');
+});
+
+test('logprob: 首个非空白条目非对象时按不可信剔除', () => {
+  const extracted = extractFirstTokenLogprob({
+    content: ['42', { token: '43', logprob: -0.2, top_logprobs: [{ token: '43', logprob: -0.2 }] }],
+  });
+  assert.equal(extracted.position, null);
+  assert.equal(extracted.trusted, false);
+  assert.equal(extracted.reason, 'malformed_first_token');
+});
+
+test('logprob: 旧版形态首个非空白 token 畸形时按不可信剔除', () => {
+  const extracted = extractFirstTokenLogprob({
+    tokens: [' ', 'he', 'llo'],
+    token_logprobs: [-0.01, null, -0.1],
+    top_logprobs: [{ ' ': -0.01 }, { he: -0.5 }, { llo: -0.1 }],
+  });
+  assert.equal(extracted.position, null);
+  assert.equal(extracted.trusted, false);
+  assert.equal(extracted.reason, 'malformed_first_token');
+});
+
+test('logprob: 同名 token 的 top logprob 与采样值自相矛盾 → 不可信（top_logprob_mismatch）', () => {
+  const extracted = extractFirstTokenLogprob({
+    content: [{ token: 'A', logprob: -0.1, top_logprobs: [{ token: 'A', logprob: -1.4 }, { token: 'B', logprob: -2.0 }] }],
+  });
+  assert.equal(extracted.position?.token, 'A');
+  assert.equal(extracted.trusted, false);
+  assert.equal(extracted.reason, 'top_logprob_mismatch');
+});
+
+test('logprob: 同名 token 的 top logprob 在 1e-3 容差内 → 仍可信（兼容上游四舍五入）', () => {
+  const extracted = extractFirstTokenLogprob({
+    content: [{ token: 'A', logprob: -0.5, top_logprobs: [{ token: 'A', logprob: -0.5005 }, { token: 'B', logprob: -2.5 }] }],
+  });
+  assert.equal(extracted.trusted, true);
+  assert.equal(extracted.reason, null);
+});
+
+test('logprob: NaN/±Infinity/正数 logprob 在解析入口即被拒（不得进入 validatePosition 的数值比较）', () => {
+  // 采样值非有限：asFiniteLogprob 拒绝 → 首个非空白条目按畸形剔除（不会与 top 项做 NaN 比较后误判可信）
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    const extracted = extractFirstTokenLogprob({
+      content: [{ token: 'A', logprob: bad, top_logprobs: [{ token: 'A', logprob: bad }] }],
+    });
+    assert.equal(extracted.position, null, `logprob=${String(bad)} 不得产出位置`);
+    assert.equal(extracted.trusted, false);
+    assert.equal(extracted.reason, 'malformed_first_token');
+  }
+  // top 条目里的非有限/正数值：parseTopTokens 逐条过滤，采样值仍有效但 top 变空 → empty_top_logprobs
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, 0.5]) {
+    const extracted = extractFirstTokenLogprob({
+      content: [{ token: 'A', logprob: -0.1, top_logprobs: [{ token: 'A', logprob: bad }] }],
+    });
+    assert.equal(extracted.position?.token, 'A');
+    assert.equal(extracted.trusted, false, `top logprob=${String(bad)} 不得判可信`);
+    assert.equal(extracted.reason, 'empty_top_logprobs');
+  }
+  // top 条目为 null/非对象：不得抛错，按过滤后为空处理
+  const withNull = extractFirstTokenLogprob({
+    content: [{ token: 'A', logprob: -0.1, top_logprobs: [null, 'x', 42] }],
+  });
+  assert.equal(withNull.position?.token, 'A');
+  assert.equal(withNull.trusted, false);
+  assert.equal(withNull.reason, 'empty_top_logprobs');
+});
