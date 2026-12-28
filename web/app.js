@@ -130,7 +130,7 @@ export function buildCommand(input) {
       : [
           'bash/zsh:  export MODEL_XRAY_KEY=你的key',
           "PowerShell: $env:MODEL_XRAY_KEY='你的key'",
-          '注意：参数以单引号引用，请在 PowerShell 或 bash/zsh 中执行；cmd.exe 请切换到 cmd.exe 模式。',
+          '注意：参数以单引号引用，请在 PowerShell 或 bash/zsh 中执行；cmd.exe 用户请改用 PowerShell 运行，或将参数外层的单引号替换为双引号（先执行 set MODEL_XRAY_KEY=你的key）。',
         ];
 
   const baseUrl = String(input?.baseUrl ?? '').trim();
@@ -411,6 +411,27 @@ export function buildCommand(input) {
 
 // 总评徽标：仅 fail 有结论词（不通过）；pass/warn/unknown 一律只展示分数（无「可疑/通过」档）
 const OVERALL_LABEL = { fail: '不通过', unknown: '未判定' };
+
+/** 探针/日志阶段中文名（与日志 [RUN] 阶段名、报告 outcome.id 对齐；未知 id 原样回退显示）。 */
+const PROBE_CN_LABELS = {
+  identity: '身份真伪',
+  context: '上下文实测',
+  billing: '用量计费',
+  capability: '能力矩阵',
+  quality: '输出质量',
+  ttft: '首字时延',
+  decoy: '诱饵对照',
+  tokenizer: '分词对照',
+  fingerprint: '统计指纹',
+};
+
+/** 大字总分下的一句话诚实结论：明确区分「实锤不通过 / 有告警但可能 exit 0 / 未判定」。 */
+const SCORECARD_VERDICTS = {
+  pass: '本轮已测项目未触发换壳或乱收费实锤，整体未见明显异常；各维度实测结果与证据见下。',
+  warn: '存在告警级信号，但没有 fail 级实锤：注意这种报告命令退出码仍可能是 0，请以本页分数与下方异常项为准。',
+  fail: '存在不通过实锤：身份或计费维度触发 fail（换壳 / 乱收费等），建议先停用该端点并核对下方异常项与证据编号。',
+  unknown: '未能得出完整结论：部分维度未判定或测试未跑通，请核对 Key、接口地址、模型与网络后重测。',
+};
 
 function badgeClass(level) {
   return ['pass', 'warn', 'fail', 'unknown'].includes(level) ? level : 'unknown';
@@ -708,21 +729,45 @@ export function renderScorecard(jsonText) {
       level === 'fail' && typeof raw === 'number' && raw > 45 ? 45 : raw;
     const scoreLabel = score === null || score === undefined ? '—' : String(score);
     const headline = fieldText(record, 'headline') ?? '—';
-    return `        <tr><td>${escapeHtml(id)}</td><td><span class="badge badge-${badgeClass(level ?? '')}">${escapeHtml(levelLabel)}</span></td><td class="score">${escapeHtml(scoreLabel)}</td><td>${escapeHtml(headline)}</td></tr>`;
+    const cn = PROBE_CN_LABELS[id] ?? '';
+    const idCell = cn === '' ? escapeHtml(id) : `<span class="probe-cn">${escapeHtml(cn)}</span><span class="probe-id">${escapeHtml(id)}</span>`;
+    return `        <tr><td>${idCell}</td><td><span class="badge badge-${badgeClass(level ?? '')}">${escapeHtml(levelLabel)}</span></td><td class="score">${escapeHtml(scoreLabel)}</td><td>${escapeHtml(headline)}</td></tr>`;
   });
 
   const findings = [];
+  const anomalies = [];
+  let unknownOutcomeCount = 0;
   for (const raw of data.outcomes) {
     if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) continue;
-    if (!Array.isArray(raw.findings)) continue;
-    for (const item of raw.findings) {
+    const probeId = fieldText(raw, 'id') ?? '（未知探针）';
+    if (fieldText(raw, 'level') === 'unknown') unknownOutcomeCount += 1;
+    const rawFindings = Array.isArray(raw.findings) ? raw.findings : [];
+    const bad = [];
+    for (const item of rawFindings) {
       if (item === null || typeof item !== 'object' || Array.isArray(item)) continue;
       const message = fieldText(item, 'message');
       if (message === null) continue;
       const level = fieldText(item, 'level') ?? 'info';
       findings.push(`        <li><span class="badge badge-${badgeClass(level)}">${escapeHtml(level)}</span> ${escapeHtml(message)}</li>`);
+      if (level === 'fail' || level === 'warn') bad.push({ item, level, message });
+    }
+    // 异常要点置顶：口径与 src/report/summary.ts collectAnomalies 一致——扫全部 outcome 的 fail/warn findings
+    // （不按 outcome.level 过滤），outcome 判 fail 但缺 fail finding 或无 fail/warn finding 时补 headline 合成行。
+    if (bad.length > 0) {
+      let sawFail = false;
+      for (const entry of bad) {
+        if (entry.level === 'fail') sawFail = true;
+        const ids = Array.isArray(entry.item.evidenceIds) ? entry.item.evidenceIds.filter((x) => typeof x === 'string') : [];
+        anomalies.push({ probe: probeId, level: entry.level, message: entry.message, evidenceIds: ids });
+      }
+      if (fieldText(raw, 'level') === 'fail' && !sawFail) {
+        anomalies.push({ probe: probeId, level: 'fail', message: fieldText(raw, 'headline') ?? '该维度结论为 fail', evidenceIds: [] });
+      }
+    } else if (fieldText(raw, 'level') === 'fail' || fieldText(raw, 'level') === 'warn') {
+      anomalies.push({ probe: probeId, level: fieldText(raw, 'level'), message: fieldText(raw, 'headline') ?? '—', evidenceIds: [] });
     }
   }
+  anomalies.sort((a, b) => (a.level === b.level ? 0 : a.level === 'fail' ? -1 : 1));
 
   const notes = (Array.isArray(data.notes) ? data.notes : [])
     .filter((note) => typeof note === 'string')
@@ -732,26 +777,55 @@ export function renderScorecard(jsonText) {
   const overall = typeof data.overall === 'string' ? data.overall : '';
   const overallLabel = OVERALL_LABEL[overall] ?? null;
   const overallBadge = overallLabel === null ? '' : `<span class="badge badge-${badgeClass(overall)}">${escapeHtml(overallLabel)}</span>`;
+  const verdictText = SCORECARD_VERDICTS[overall] ?? '未识别总体档位，请查看下方各探针原始结论。';
+  // 证据编号上限与 src/report/summary.ts MAX_EVIDENCE_REFS（12）一致，防统计指纹百条 id 刷屏
+  const formatRefs = (ids) =>
+    ids.length === 0 ? '' : ids.length <= 12 ? ids.join(', ') : `${ids.slice(0, 12).join(', ')} …（共 ${ids.length} 条，完整列表见 JSON 报告）`;
+  const anomalyBoxClass = anomalies.some((a) => a.level === 'fail') ? '' : ' top-anomalies-warn';
+  const anomalyBlock =
+    anomalies.length > 0
+      ? [
+          `  <div class="top-anomalies${anomalyBoxClass}" role="region" aria-label="异常要点置顶">`,
+          `    <h4>异常要点置顶（${anomalies.length} 项）</h4>`,
+          '    <ul class="findings">',
+          ...anomalies.map(
+            (a) =>
+              `      <li><span class="badge badge-${badgeClass(a.level)}">${a.level === 'fail' ? 'FAIL' : 'WARN'}</span> <strong>${escapeHtml(a.probe)}</strong> ${escapeHtml(a.message)}${a.evidenceIds.length > 0 ? ` <span class="anomaly-refs">(${escapeHtml(formatRefs(a.evidenceIds))})</span>` : ''}</li>`,
+          ),
+          '    </ul>',
+          '  </div>',
+        ]
+      : [`  <p class="anomaly-clear">未发现异常${unknownOutcomeCount > 0 ? `（另有 ${unknownOutcomeCount} 个维度为 N/A 未判定）` : ''}。</p>`];
 
   const billingOutcome = data.outcomes.find((raw) => fieldText(raw, 'id') === 'billing');
   const billingBlock = renderBillingMetrics(billingOutcome);
+  const billingFold =
+    billingBlock.length > 0
+      ? ['  <details class="metrics-detail"><summary>计费指标摘要（点击展开）</summary>', ...billingBlock, '  </details>']
+      : [];
   const metricDetails = data.outcomes.flatMap((raw) => renderMetricsDetail(raw, fieldText(raw, 'id') ?? '（缺失）'));
 
   const html = [
     '<section class="scorecard">',
-    `  <div class="scorecard-head"><span class="total">可信度总分：${escapeHtml(total)}</span>${overallBadge}</div>`,
+    `  <div class="scorecard-hero scorecard-hero-${badgeClass(overall)}">`,
+    `    <div class="scorecard-head"><span class="total">可信度总分：${escapeHtml(total)}</span>${overallBadge}</div>`,
+    `    <p class="scorecard-verdict">${escapeHtml(verdictText)}</p>`,
+    '  </div>',
+    ...anomalyBlock,
     '  <table class="probes">',
     '    <thead><tr><th>探针</th><th>结论</th><th>得分</th><th>摘要</th></tr></thead>',
     '    <tbody>',
     ...scoreRows,
     '    </tbody>',
     '  </table>',
-    ...billingBlock,
+    ...billingFold,
     ...metricDetails,
-    `  <h4>findings（${findings.length}）</h4>`,
+    `  <details class="metrics-detail"><summary>全部 findings 原始明细（${findings.length} 条，点击展开）</summary>`,
     ...(findings.length > 0 ? ['  <ul class="findings">', ...findings, '  </ul>'] : ['  <p class="placeholder">无 findings。</p>']),
-    `  <h4>notes（${notes.length}）</h4>`,
+    '  </details>',
+    `  <details class="metrics-detail"><summary>补充说明 notes（${notes.length} 条，点击展开）</summary>`,
     ...(notes.length > 0 ? ['  <ul class="notes">', ...notes, '  </ul>'] : ['  <p class="placeholder">无 notes。</p>']),
+    '  </details>',
     '</section>',
   ].join('\n');
   return { html, error: null };
@@ -935,6 +1009,455 @@ export function isTokenAuthError(status, data) {
   return /x-model-xray-token/i.test(error);
 }
 
+// ---------------------------------------------------------------------------
+// 一键导入解析（仅「模型检测」填表用，非网关渠道导入）：纯函数，Node 可直接测试。
+// 支持 bash / cmd / PowerShell curl 续行与 -H/-d/--url、JSON（含 env）、KEY=VALUE /
+// export / set / $env: / Python dict，以及一行「接口地址 Key 模型ID」。
+// 安全约束：占位符密钥不填；错误文案不回显原文；URL 剥离 query/hash/userinfo 与端点后缀。
+// ---------------------------------------------------------------------------
+
+const QUICK_PASTE_MAX_LEN = 200_000;
+
+const QUICK_VALUE_FLAGS = new Set([
+  '-H', '--header', '-d', '--data', '--data-raw', '--data-binary', '--data-ascii', '--data-urlencode',
+  '-X', '--request', '-u', '--user', '-A', '--user-agent', '-e', '--referer', '-b', '--cookie', '-c', '--cookie-jar',
+  '-o', '--output', '-x', '--proxy', '--connect-timeout', '--max-time', '-m', '-T', '--upload-file',
+  '--url', '--cert', '--cacert', '--capath', '--key', '-F', '--form', '-w', '--write-out', '-D', '--dump-header',
+  '--base-url', '--model', '--model-name', '-Uri', '-Headers', '-Body', '-Method',
+]);
+
+const QUICK_DATA_FLAGS = new Set(['-d', '--data', '--data-raw', '--data-binary', '--data-ascii', '--data-urlencode', '-Body', '--body']);
+
+function isQuickPlaceholder(raw) {
+  const s = String(raw ?? '').trim();
+  if (s === '') return true;
+  return /^(?:<[^>]*>|\$\{?[^}]*\}?|\$\w+.*|%[^%]+%|你的.*|your(?:[-_\s].*|$)|sk-x{3,}|sk-\.\.\..*|x{4,}|\*{3,})$/i.test(s);
+}
+
+function stripQuickWrap(raw) {
+  let s = String(raw ?? '').trim();
+  for (let round = 0; round < 6; round += 1) {
+    const before = s;
+    s = s.replace(/^[()]+|[,;)}\]]+$/g, '').trim();
+    const quote = /^(["'])([\s\S]*)\1$/.exec(s);
+    if (quote) {
+      s = quote[2];
+      continue;
+    }
+    const angle = /^<([^<>]+)>$/.exec(s);
+    if (angle) {
+      s = angle[1];
+    }
+    if (s === before) break;
+  }
+  return s.trim();
+}
+
+function cleanQuickKey(raw) {
+  let s = stripQuickWrap(raw);
+  s = s.replace(/^Bearer\s+/i, '').trim();
+  s = stripQuickWrap(s);
+  if (s.length < 6 || s.length > 512 || /\s/.test(s) || isQuickPlaceholder(s)) return null;
+  if (['bearer', 'basic', 'token', 'apikey', 'api_key', 'key', 'null', 'true', 'false', 'undefined', 'none', 'password', 'secret'].includes(s.toLowerCase())) {
+    return null;
+  }
+  return s;
+}
+
+function cleanQuickModel(raw) {
+  const s = stripQuickWrap(raw);
+  if (s.length < 2 || s.length > 200 || /\s/.test(s) || isQuickPlaceholder(s)) return null;
+  if (/^https?:\/\//i.test(s) || ['true', 'false', 'null', 'none', 'model'].includes(s.toLowerCase())) return null;
+  return s;
+}
+
+/** 主机形态粗判：拒绝把带版本号的模型 ID（如 qwen2.5、gpt-4o）误判为无协议域名。 */
+function looksLikeQuickUrlToken(raw) {
+  const t = stripQuickWrap(raw);
+  if (/^https?:\/\/\S+/i.test(t)) return true;
+  return /^(?:(?:localhost|(?:\d{1,3}\.){3}\d{1,3})(?::\d{1,5})?|(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}(?::\d{1,5})?)\/[^\s]*$/i.test(t);
+}
+
+/** 清洗接口地址：剥 query/hash/userinfo、去 chat/completions 等端点后缀与尾斜杠，顺带提取 query 里的 key。 */
+function cleanQuickBaseUrl(raw) {
+  let text = stripQuickWrap(raw).replace(/[.,]+$/g, '');
+  if (text === '') return { url: null, keyFromUrl: '', error: null };
+  const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//.exec(text);
+  if (schemeMatch && !/^https?$/i.test(schemeMatch[1])) {
+    return { url: null, keyFromUrl: '', error: `接口地址仅支持 http/https：收到 ${redactUrlForEcho(text)}，正确示例：https://relay.example.com/v1` };
+  }
+  if (!schemeMatch) {
+    if (!looksLikeQuickUrlToken(text) && !/^(?:localhost|(?:\d{1,3}\.){3}\d{1,3})(?::\d{1,5})?$/i.test(text)) {
+      return { url: null, keyFromUrl: '', error: null };
+    }
+    const isLocal = /^(?:localhost|127\.|0\.0\.0\.0|10\.|192\.168\.|\[)/i.test(text);
+    text = `${isLocal ? 'http' : 'https'}://${text}`;
+  }
+  let u;
+  try {
+    u = new URL(text);
+  } catch {
+    return { url: null, keyFromUrl: '', error: `接口地址不是合法 URL：收到 ${redactUrlForEcho(text)}，示例：https://relay.example.com/v1` };
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    return { url: null, keyFromUrl: '', error: `接口地址仅支持 http/https：收到 ${redactUrlForEcho(text)}。` };
+  }
+  let keyFromUrl = '';
+  for (const name of ['key', 'api_key', 'apikey', 'api-key', 'token', 'access_token']) {
+    const cleaned = cleanQuickKey(u.searchParams.get(name) ?? '');
+    if (cleaned !== null) {
+      keyFromUrl = cleaned;
+      break;
+    }
+  }
+  if (keyFromUrl === '' && u.password !== '') {
+    try {
+      keyFromUrl = cleanQuickKey(decodeURIComponent(u.password)) ?? '';
+    } catch {
+      keyFromUrl = '';
+    }
+  }
+  let pathname = u.pathname.replace(/\/+$/, '');
+  pathname = pathname.replace(/\/(?:chat\/completions|completions|responses|messages|models)$/i, '');
+  return { url: `${u.origin}${pathname}`, keyFromUrl, error: null };
+}
+
+function normalizeQuickFieldName(raw) {
+  return String(raw ?? '').trim().toLowerCase().replace(/[\s_.\-]/g, '');
+}
+
+/** 把字段名归类为 baseUrl / apiKey / model（严格名单 + 受控后缀，避免把 Content-Type、https、image_url 误判）。 */
+function classifyQuickFieldName(rawName) {
+  const norm = normalizeQuickFieldName(rawName);
+  if (
+    ['url', 'baseurl', 'apiurl', 'apibase', 'apibaseurl', 'endpoint', '接口地址', '接口url', 'api地址', '端点', '端点地址', '接口', '上游地址'].includes(norm) ||
+    norm.endsWith('baseurl')
+  ) {
+    return 'baseUrl';
+  }
+  if (
+    ['key', 'apikey', 'token', 'authtoken', 'accesstoken', 'authorization', 'secretkey', '密钥', '令牌', 'api密钥'].includes(norm) ||
+    norm.endsWith('apikey') || norm.endsWith('xraykey') || norm.endsWith('authtoken') || norm.endsWith('accesstoken') ||
+    ['openaikey', 'anthropickey', 'geminikey'].includes(norm)
+  ) {
+    return 'apiKey';
+  }
+  if (['model', 'modelid', 'modelname', '模型', '模型id', '模型名', '模型名称'].includes(norm)) return 'model';
+  if (norm.endsWith('model') && !norm.includes('small') && !norm.includes('fast') && norm.length <= 28) return 'model-low';
+  return null;
+}
+
+/** shell/PowerShell/cmd 风格分词：支持三类换行续行、单/双引号、$'...'、转义引号；返回 token 数组。 */
+function tokenizeQuickShell(rawText) {
+  const text = String(rawText)
+    .replace(/\\\r?\n[ \t]*/g, ' ')
+    .replace(/`\r?\n[ \t]*/g, ' ')
+    .replace(/\^\r?\n[ \t]*/g, ' ');
+  const tokens = [];
+  let cur = '';
+  let started = false;
+  let quote = null;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      else cur += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = null;
+      } else if (ch === '\\' && i + 1 < text.length && (text[i + 1] === '"' || text[i + 1] === '\\')) {
+        cur += text[i + 1];
+        i += 1;
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (ch === '$' && (text[i + 1] === "'" || text[i + 1] === '"')) {
+      quote = text[i + 1];
+      started = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      started = true;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < text.length && /[\s"'\\]/.test(text[i + 1])) {
+      cur += text[i + 1];
+      started = true;
+      i += 1;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (started || cur !== '') tokens.push(cur);
+      cur = '';
+      started = false;
+      continue;
+    }
+    cur += ch;
+    started = true;
+  }
+  if (started || cur !== '') tokens.push(cur);
+  return tokens;
+}
+
+/**
+ * 从 cURL / JSON / 环境变量 / 文本中解析「接口地址、API Key、模型 ID」。
+ * 不抛异常；占位符 key 不填；error 非 null 时一定不含粘贴原文与任何识别出的 key。
+ * @returns {{ baseUrl: string, apiKey: string, model: string, found: string[], error: string | null }}
+ */
+export function parseQuickPaste(input) {
+  const text = String(input ?? '').slice(0, QUICK_PASTE_MAX_LEN);
+  const baseUrlCandidates = [];
+  const apiKeyCandidates = [];
+  const modelCandidates = [];
+  const rawSecrets = [];
+  let firstUrlError = null;
+
+  const addBaseUrl = (rawCandidate, priority) => {
+    const cleaned = cleanQuickBaseUrl(rawCandidate);
+    if (cleaned.url !== null) {
+      baseUrlCandidates.push({ value: cleaned.url, priority });
+      if (cleaned.keyFromUrl !== '') apiKeyCandidates.push({ value: cleaned.keyFromUrl, priority: priority - 5 });
+    } else if (cleaned.error !== null && priority >= 75 && firstUrlError === null) {
+      firstUrlError = cleaned.error;
+    }
+  };
+  const addKey = (rawCandidate, priority) => {
+    const cleaned = cleanQuickKey(rawCandidate);
+    if (cleaned !== null) {
+      apiKeyCandidates.push({ value: cleaned, priority });
+      rawSecrets.push(String(rawCandidate));
+    }
+  };
+  const addModel = (rawCandidate, priority) => {
+    const cleaned = cleanQuickModel(rawCandidate);
+    if (cleaned !== null) modelCandidates.push({ value: cleaned, priority });
+  };
+  const pickBest = (list) => {
+    let best = null;
+    for (const item of list) {
+      if (best === null || item.priority > best.priority) best = item;
+    }
+    return best === null ? '' : best.value;
+  };
+
+  if (text.trim() === '') {
+    return { baseUrl: '', apiKey: '', model: '', found: [], error: '粘贴内容为空：请粘贴 cURL 命令、JSON 配置、KEY=VALUE 或一行「接口地址 Key 模型ID」。' };
+  }
+
+  // ① Shell / curl token 解析（优先级最高：显式 -H / -d / --url / --base-url / --model）
+  const tokens = tokenizeQuickShell(text);
+  const consumed = new Set();
+  let sawCurl = false;
+  const handleFlag = (flag, value) => {
+    if (value === null || value === undefined) return;
+    if (flag === '-H' || flag === '--header') {
+      const idx = value.indexOf(':');
+      if (idx > 0) {
+        const hName = value.slice(0, idx).trim().toLowerCase();
+        const hVal = value.slice(idx + 1).trim();
+        if (hName === 'authorization') addKey(hVal, 100);
+        else if (hName === 'x-api-key' || hName === 'api-key' || hName === 'x-goog-api-key') addKey(hVal, 95);
+      }
+      return;
+    }
+    if (QUICK_DATA_FLAGS.has(flag)) {
+      if (value.trimStart().startsWith('{')) {
+        try {
+          const body = JSON.parse(value);
+          if (body !== null && typeof body === 'object' && !Array.isArray(body) && typeof body.model === 'string') {
+            addModel(body.model, 100);
+          }
+        } catch {
+          /* 非标准 JSON（如 shell 变量拼接）走下面的宽松 model 匹配 */
+        }
+      }
+      const loose = /["']?model["']?\s*:\s*["']([^"']+)["']/i.exec(value) ?? /(?:^|&)model=([^&\s]+)/i.exec(value);
+      if (loose) {
+        let modelValue = loose[1];
+        try {
+          modelValue = decodeURIComponent(modelValue);
+        } catch {
+          /* 畸形百分号编码（如 %ZZ）按原串解析，绝不让 parseQuickPaste 抛异常 */
+        }
+        addModel(modelValue, 95);
+      }
+      return;
+    }
+    if (flag === '--url' || flag === '--base-url') addBaseUrl(value, 100);
+    else if (flag === '-Uri') addBaseUrl(value, 95);
+    else if (flag === '--model' || flag === '--model-name') addModel(value, 100);
+    else if (flag === '-u' || flag === '--user') {
+      const colon = value.indexOf(':');
+      if (colon >= 0) addKey(value.slice(colon + 1), 70);
+    }
+  };
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (/^(?:curl(?:\.exe)?|invoke-webrequest|invoke-restmethod|irm|iwr)$/i.test(tok)) {
+      consumed.add(i);
+      sawCurl = true;
+      continue;
+    }
+    if (tok === '--') {
+      consumed.add(i);
+      break;
+    }
+    if (tok.startsWith('--')) {
+      consumed.add(i);
+      const eq = tok.indexOf('=');
+      const flag = eq > 0 ? tok.slice(0, eq) : tok;
+      if (QUICK_VALUE_FLAGS.has(flag)) {
+        if (eq > 0) {
+          handleFlag(flag, tok.slice(eq + 1));
+        } else if (i + 1 < tokens.length) {
+          consumed.add(i + 1);
+          handleFlag(flag, tokens[i + 1]);
+          i += 1;
+        }
+      }
+      continue;
+    }
+    if (tok.startsWith('-') && tok.length > 1) {
+      consumed.add(i);
+      const shortFlag = tok.slice(0, 2);
+      if (QUICK_VALUE_FLAGS.has(shortFlag)) {
+        if (tok.length === 2) {
+          if (i + 1 < tokens.length) {
+            consumed.add(i + 1);
+            handleFlag(shortFlag, tokens[i + 1]);
+            i += 1;
+          }
+        } else {
+          handleFlag(shortFlag, tok.slice(2).replace(/^=/, ''));
+        }
+      } else if (/^-Uri$/.test(tok) && i + 1 < tokens.length) {
+        consumed.add(i + 1);
+        handleFlag('-Uri', tokens[i + 1]);
+        i += 1;
+      }
+      continue;
+    }
+    if (!consumed.has(i) && looksLikeQuickUrlToken(tok)) {
+      addBaseUrl(tok, sawCurl ? 100 : 95);
+    }
+  }
+
+  // ② 纯 JSON / 内嵌 JSON 对象（含 env 字段块，如 Claude Code 配置）
+  const extractFromObject = (obj, priority) => {
+    if (obj === null || typeof obj !== 'object' || Array.isArray(obj)) return;
+    const targets = [obj];
+    if (obj.env !== null && typeof obj.env === 'object' && !Array.isArray(obj.env)) targets.push(obj.env);
+    for (const target of targets) {
+      for (const [key, value] of Object.entries(target)) {
+        if (typeof value !== 'string' && typeof value !== 'number') continue;
+        const kind = classifyQuickFieldName(key);
+        if (kind === 'baseUrl') addBaseUrl(String(value), priority);
+        else if (kind === 'apiKey') addKey(String(value), priority);
+        else if (kind === 'model') addModel(String(value), priority + 10);
+        else if (kind === 'model-low') addModel(String(value), priority - 20);
+      }
+    }
+  };
+  const trimmed = text.trim();
+  let parsedJson = false;
+  if (trimmed.startsWith('{')) {
+    try {
+      extractFromObject(JSON.parse(trimmed), 85);
+      parsedJson = true;
+    } catch {
+      /* 非完整 JSON（如混在说明文字里）尝试花括号切片 */
+    }
+  }
+  if (!parsedJson && trimmed.includes('{') && trimmed.includes('}')) {
+    const startBrace = trimmed.indexOf('{');
+    const endBrace = trimmed.lastIndexOf('}');
+    if (endBrace > startBrace) {
+      try {
+        extractFromObject(JSON.parse(trimmed.slice(startBrace, endBrace + 1)), 85);
+      } catch {
+        /* 继续走 KV / 文本兜底 */
+      }
+    }
+  }
+
+  // ③ 逐行 / 行内 KEY=VALUE、key: value、PowerShell 哈希表、Python dict 键值对（支持中英文键名与中文冒号）
+  const PAIR_RE = /['"]?([A-Za-z][A-Za-z0-9_.\-]{0,39}|[一-龥]{1,20})['"]?\s*(?:[:=：])\s*("[^"]*"|'[^']*'|[^\s,;"'}\]\\`]+)/g;
+  for (const line of text.split(/\r?\n/)) {
+    const cleanLine = line.replace(/^\s*(?:export\s+|setx?\s+|\$env:)\s*/i, '');
+    PAIR_RE.lastIndex = 0;
+    let m;
+    while ((m = PAIR_RE.exec(cleanLine)) !== null) {
+      const kind = classifyQuickFieldName(m[1]);
+      if (kind === 'baseUrl') addBaseUrl(m[2], 80);
+      else if (kind === 'apiKey') addKey(m[2], m[1].trim().toLowerCase() === 'authorization' ? 92 : 80);
+      else if (kind === 'model') addModel(m[2], 85);
+      else if (kind === 'model-low') addModel(m[2], 60);
+    }
+  }
+
+  // ④ 裸 URL 兜底（文本里没写「URL:」标签，如 Markdown 说明里带一个接口链接）
+  const urlMatches = text.match(/https?:\/\/[^\s"'<>\\)\]（），,;；]+/gi) ?? [];
+  for (const rawUrl of urlMatches) addBaseUrl(rawUrl, 60);
+
+  // ⑤ 一行「URL KEY [MODEL]」位置解析（短输入且无 curl 旗标时）
+  const simpleParts = trimmed.split(/\s+/).map(stripQuickWrap).filter(Boolean);
+  if (simpleParts.length >= 2 && simpleParts.length <= 4 && looksLikeQuickUrlToken(simpleParts[0])) {
+    addBaseUrl(simpleParts[0], 75);
+    if (simpleParts.length === 2) {
+      if (/^(?:sk-|AIza)/i.test(simpleParts[1]) || (simpleParts[1].length >= 16 && /^[A-Za-z0-9_-]+$/.test(simpleParts[1]))) {
+        addKey(simpleParts[1], 60);
+      } else {
+        addModel(simpleParts[1], 65);
+      }
+    } else {
+      addKey(simpleParts[1], 60);
+      addModel(simpleParts[2], 70);
+    }
+  }
+
+  // ⑥ 兜底：散落但符合常见形态的 sk- 密钥、知名模型族裸 token（仅在其他来源都未提供时生效）
+  for (const t of tokens) {
+    const cleaned = cleanQuickKey(stripQuickWrap(t));
+    if (cleaned !== null && /^sk-/i.test(cleaned) && !isQuickPlaceholder(cleaned)) {
+      apiKeyCandidates.push({ value: cleaned, priority: 40 });
+    }
+  }
+  if (modelCandidates.length === 0 && text.length < 400) {
+    for (const t of tokens) {
+      const cleaned = stripQuickWrap(t);
+      if (/^(?:gpt|chatgpt|claude|gemini|glm|deepseek|qwen|qwq|o1|o3|o4|llama|mistral|mixtral|kimi|moonshot|doubao|ernie|minimax|abab|hunyuan)[A-Za-z0-9._:/-]*$/i.test(cleaned)) {
+        addModel(cleaned, 40);
+      }
+    }
+  }
+
+  const baseUrl = pickBest(baseUrlCandidates);
+  const apiKey = pickBest(apiKeyCandidates);
+  const model = pickBest(modelCandidates);
+  const found = [];
+  if (baseUrl !== '') found.push('接口地址');
+  if (apiKey !== '') found.push('API Key');
+  if (model !== '') found.push('模型 ID');
+
+  let error = null;
+  if (found.length === 0) {
+    error =
+      firstUrlError !== null
+        ? firstUrlError
+        : '没有识别到接口地址、API Key 或模型：支持 curl（-H/-d/--url）、JSON（含 env）、KEY=VALUE，或一行「接口地址 Key 模型ID」。占位符密钥（如 <key>、${KEY}、你的key）会自动忽略，请换成真实值。';
+  }
+  // 防御性二次脱敏：任何情况下 error 都不携带识别出的 key 或完整原文片段
+  if (error !== null) error = scrubSecrets(error, [apiKey, ...rawSecrets]);
+  return { baseUrl, apiKey, model, found, error };
+}
+
 
 // ---------------------------------------------------------------------------
 // DOM 接线（仅浏览器执行；Node 测试 import 时 document 为 undefined，直接跳过）
@@ -1010,6 +1533,29 @@ if (typeof document !== 'undefined') {
   }
   const isOffline = () => token === null;
 
+  // —— 主题（浅色默认；localStorage 持久化；head 内联脚本已先行恢复 data-theme 防闪烁） ——
+  const THEME_STORAGE_KEY = 'mx-theme';
+  const currentTheme = () => (document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light');
+  function applyTheme(theme) {
+    const next = theme === 'dark' ? 'dark' : 'light';
+    document.documentElement.setAttribute('data-theme', next);
+    const btn = byId('btn-theme-toggle');
+    if (btn) {
+      btn.textContent = next === 'dark' ? '切换浅色' : '切换深色';
+      btn.setAttribute('aria-pressed', next === 'dark' ? 'true' : 'false');
+    }
+  }
+  applyTheme(currentTheme());
+  byId('btn-theme-toggle')?.addEventListener('click', () => {
+    const next = currentTheme() === 'dark' ? 'light' : 'dark';
+    applyTheme(next);
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, next);
+    } catch {
+      /* 隐私模式禁用存储时仅本次会话生效，不报错 */
+    }
+  });
+
   // —— 三 tab 切换 ——
   const tabs = { test: byId('tab-test'), gateway: byId('tab-gateway'), reports: byId('tab-reports') };
   const panels = { test: byId('panel-test'), gateway: byId('panel-gateway'), reports: byId('panel-reports') };
@@ -1032,9 +1578,11 @@ if (typeof document !== 'undefined') {
   // —— key 条：状态读取 / 保存 / 清除（key 只提交给本地服务，响应不含 key 值） ——
   const keyDot = byId('key-dot');
   const keyState = byId('key-state');
+  let serverHasKey = false;
   function renderKeyStatus(info) {
     const source = info?.keySource ?? null;
-    if (keyDot) keyDot.classList.toggle('on', source !== null);
+    serverHasKey = source !== null;
+    if (keyDot) keyDot.classList.toggle('on', serverHasKey);
     if (keyState) {
       keyState.textContent =
         source === 'page'
@@ -1146,6 +1694,59 @@ if (typeof document !== 'undefined') {
   }
   updateCommandPreview();
 
+  // —— 一键导入：只解析文本填「模型检测」三项表单，不自动发请求、不回显 Key ——
+  function showQuickPasteStatus(message, isError = false) {
+    const box = byId('quick-paste-status');
+    if (box === null) return;
+    box.textContent = message;
+    box.classList.toggle('is-error', isError);
+    box.removeAttribute('hidden');
+  }
+  function applyQuickPaste() {
+    const parsed = parseQuickPaste(inputValue('f-quick-paste'));
+    if (parsed.error !== null) {
+      showQuickPasteStatus(parsed.error, true);
+      return;
+    }
+    const filledLabels = [];
+    if (parsed.baseUrl !== '') {
+      const el = byId('f-base-url');
+      if (el) el.value = parsed.baseUrl;
+      filledLabels.push('接口地址');
+    }
+    if (parsed.apiKey !== '') {
+      const el = byId('f-key');
+      if (el) el.value = parsed.apiKey;
+      filledLabels.push('API Key（密码框）');
+    }
+    if (parsed.model !== '') {
+      const el = byId('f-model');
+      if (el) el.value = parsed.model;
+      filledLabels.push('模型 ID');
+    }
+    updateCommandPreview();
+    // 清空粘贴原文，避免用户之后重新展开「一键导入」时看到残留的明文 Key/cURL
+    const pasteInput = byId('f-quick-paste');
+    if (pasteInput) pasteInput.value = '';
+    const stillMissing = [];
+    if (parsed.baseUrl === '' && inputValue('f-base-url').trim() === '') stillMissing.push('接口地址');
+    if (parsed.apiKey === '' && inputValue('f-key').trim() === '' && !serverHasKey) stillMissing.push('API Key');
+    if (parsed.model === '' && inputValue('f-model').trim() === '') stillMissing.push('模型 ID');
+    let message = `已填入：${filledLabels.join('、')}。`;
+    if (stillMissing.length > 0) message += ` 未识别到${stillMissing.join('、')}，请补充后再点「一键检测」。`;
+    else message += ' 三项已齐，可直接点击「一键检测」。';
+    showQuickPasteStatus(message, false);
+    const box = byId('quick-paste-box');
+    if (box && box.tagName === 'DETAILS') box.open = false;
+  }
+  byId('btn-quick-fill')?.addEventListener('click', () => applyQuickPaste());
+  byId('f-quick-paste')?.addEventListener('keydown', (event) => {
+    if (event instanceof KeyboardEvent && event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+      event.preventDefault();
+      applyQuickPaste();
+    }
+  });
+
   const runError = byId('run-error');
   const runBanner = byId('run-banner');
   const runLog = byId('run-log');
@@ -1153,6 +1754,7 @@ if (typeof document !== 'undefined') {
   const runButtonLabel = byId('run-button-label');
   const runStatus = byId('run-status');
   const runStatusText = byId('run-status-text');
+  const logDetails = byId('log-details');
   let logPollTimer = null;
   let logPollBusy = false;
   let runStatusTimer = null;
@@ -1161,13 +1763,28 @@ if (typeof document !== 'undefined') {
   let currentPhase = '';
   let runTimeoutSec = 60;
 
+  function scrollToRunOutput(target) {
+    if (!target || typeof target.scrollIntoView !== 'function') return;
+    let reduceMotion = false;
+    try {
+      reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    } catch {
+      reduceMotion = false;
+    }
+    try {
+      target.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'start' });
+    } catch {
+      target.scrollIntoView();
+    }
+  }
+
   function appendLogLines(pre, lines) {
     if (!Array.isArray(lines) || lines.length === 0) return;
     const texts = lines.map((line) => (typeof line === 'object' && line !== null ? String(line.text ?? '') : String(line)));
     lastLogAt = Date.now();
     for (const text of texts) {
       const phaseMatch = text.match(/\[RUN\]\s*阶段\s+([a-z-]+)/i) ?? text.match(/\[RUN\]\s*([a-z-]+)\s+请求\s+#\d+/i);
-      if (phaseMatch !== null) currentPhase = phaseMatch[1];
+      if (phaseMatch !== null) currentPhase = phaseMatch[1].toLowerCase();
     }
     if (pre === null) return;
     if (pre.classList.contains('placeholder')) {
@@ -1177,7 +1794,15 @@ if (typeof document !== 'undefined') {
     for (const text of texts) {
       const div = document.createElement('div');
       div.className = classifyLogLine(text);
-      div.textContent = text;
+      const phaseMatch = text.match(/\[RUN\]\s*阶段\s+([a-z-]+)/i) ?? text.match(/\[RUN\]\s*([a-z-]+)\s+请求\s+#\d+/i);
+      const cnPhase = phaseMatch ? PROBE_CN_LABELS[phaseMatch[1].toLowerCase()] : undefined;
+      if (cnPhase !== undefined) {
+        const tag = document.createElement('span');
+        tag.className = 'phase-tag';
+        tag.textContent = `[${cnPhase}] `;
+        div.appendChild(tag);
+      }
+      div.appendChild(document.createTextNode(text));
       pre.appendChild(div);
     }
     pre.scrollTop = pre.scrollHeight;
@@ -1189,7 +1814,7 @@ if (typeof document !== 'undefined') {
   function updateRunStatus() {
     if (runStatusText === null) return;
     let text = `检测中… 已用 ${formatElapsed(Date.now() - (runStartedAt ?? Date.now()))}`;
-    if (currentPhase !== '') text += ` · 阶段 ${currentPhase}`;
+    if (currentPhase !== '') text += ` · 阶段 ${PROBE_CN_LABELS[currentPhase] ?? currentPhase}`;
     if (lastLogAt === null) {
       text += ' · 等待首个输出';
     } else {
@@ -1221,7 +1846,7 @@ if (typeof document !== 'undefined') {
       runStatusTimer = null;
     }
     if (runStatus !== null) runStatus.setAttribute('hidden', '');
-    if (runButtonLabel !== null) runButtonLabel.textContent = '开始检测';
+    if (runButtonLabel !== null) runButtonLabel.textContent = '一键检测';
   }
   function showRunBanner(kind, title, detail = '') {
     if (runBanner === null) return;
@@ -1233,7 +1858,7 @@ if (typeof document !== 'undefined') {
     const wrap = byId('report-result');
     const links = byId('report-links');
     const out = byId('report-out');
-    if (wrap === null) return;
+    if (wrap === null) return false;
     const isDryRun = jobStatus === 'done' && dryRun === true;
     if (reportPaths === null) {
       wrap.setAttribute('hidden', '');
@@ -1245,8 +1870,10 @@ if (typeof document !== 'undefined') {
         showRunBanner('fail', '⚠ 检测不通过（exit 1）：请查看日志与报告');
       } else if (exitCode === 2) {
         showRunBanner('fail', '任务出错或未得出结论（exit 2）：请核对参数/key/端点后重试，详见日志');
+      } else {
+        showRunBanner('warn', `任务结束但未生成可读取的报告（状态 ${jobStatus}，exit ${String(exitCode)}）：请查看下方日志`);
       }
-      return;
+      return isDryRun;
     }
     if (links !== null) {
       links.textContent = '';
@@ -1267,28 +1894,43 @@ if (typeof document !== 'undefined') {
     }
     // 判定优先取报告 JSON 的 overall（warn 只有这里能拿到），读不到再按退出码兜底
     let overall = null;
+    let scorecardRendered = false;
     if (out !== null && reportPaths.jsonPath !== null) {
-      const res = await fetch(`/api/reports/file?name=${encodeURIComponent(reportPaths.jsonPath)}`);
-      if (res.ok) {
-        const text = await res.text();
-        const result = renderScorecard(text);
-        out.innerHTML = result.error !== null ? `<p class="error">${escapeHtml(result.error)}</p>` : result.html;
-        try {
-          const parsed = JSON.parse(text);
-          if (typeof parsed.overall === 'string') overall = parsed.overall;
-        } catch {
-          /* overall 兜底走退出码 */
+      try {
+        const res = await fetch(`/api/reports/file?name=${encodeURIComponent(reportPaths.jsonPath)}`);
+        if (res.ok) {
+          const text = await res.text();
+          const result = renderScorecard(text);
+          out.innerHTML = result.error !== null ? `<p class="error">${escapeHtml(result.error)}</p>` : result.html;
+          scorecardRendered = result.error === null;
+          try {
+            const parsed = JSON.parse(text);
+            if (typeof parsed.overall === 'string') overall = parsed.overall;
+          } catch {
+            /* overall 兜底走退出码 */
+          }
         }
+      } catch {
+        /* 网络异常走下方兜底提示 */
       }
     }
     wrap.removeAttribute('hidden');
+    if (!scorecardRendered && out !== null) {
+      out.innerHTML = '<p class="error">评分卡渲染数据暂不可读（报告文件可能已被清理或移动）：请点击上方链接查看 HTML/Markdown/JSON 报告，或展开下方运行日志。</p>';
+    }
+    let bannerShown = true;
     if (isDryRun) showRunBanner('pass', '预演完成：未发送任何请求（报告文件见上方链接）');
     else if (jobStatus === 'error') showRunBanner('fail', '⚠ 任务异常终止（子进程失败）：请查看日志');
-    else if (overall === 'fail') showRunBanner('fail', '⚠ 检测不通过：计费或身份维度存在实锤（乱收费/明显换壳），请查看下方评分卡与 findings');
-    else if (overall === 'warn') showRunBanner('warn', '本轮完成：未触发「不通过」（无乱收费/换壳实锤）；可信度总分与分项明细见下方评分卡');
+    else if (overall === 'fail') showRunBanner('fail', '⚠ 检测不通过：身份或计费维度存在 fail 实锤（换壳 / 乱收费等），请查看下方异常要点与评分卡');
+    else if (overall === 'warn') showRunBanner('warn', '⚠ 本轮完成但有告警：未触发「不通过」实锤，但存在告警信号（注意：退出码仍可能为 0），请查看下方异常要点与评分卡');
     else if (overall === 'pass') showRunBanner('pass', '✔ 本轮完成：未发现乱收费/换壳实锤，可信度总分与分项明细见下方评分卡');
     else if (exitCode === 1) showRunBanner('fail', '⚠ 检测不通过（exit 1）：请查看日志与报告');
     else if (exitCode === 2) showRunBanner('fail', '任务出错或未得出结论（exit 2）：请核对参数/key/端点后重试，详见日志');
+    else bannerShown = false;
+    if (!bannerShown) {
+      showRunBanner('warn', `任务已结束（exit ${String(exitCode)}）但未能确认总体档位：请核对下方评分卡、原始报告或日志，勿仅凭退出码判断`);
+    }
+    return scorecardRendered || isDryRun;
   }
   function stopLogPoll() {
     if (logPollTimer !== null) {
@@ -1323,9 +1965,15 @@ if (typeof document !== 'undefined') {
         const exitCode = detail.ok ? detail.data.exitCode : null;
         const reportPaths = detail.ok ? detail.data.reportPaths : null;
         const dryRun = log.dryRun === true || (detail.ok && detail.data.dryRun === true);
-        await renderReportResult(reportPaths, exitCode, log.status, dryRun);
+        const scorecardRendered = await renderReportResult(reportPaths, exitCode, log.status, dryRun);
+        // 有可见结果（评分卡实际渲染成功 / 预演完成）→ 收起日志、滚到结果；报告读取失败或异常 → 保持日志展开
+        const hasVisibleResult = log.status !== 'error' && scorecardRendered;
+        if (logDetails) logDetails.open = !hasVisibleResult;
+        if (hasVisibleResult) scrollToRunOutput(reportPaths !== null ? byId('report-result') ?? runBanner : runBanner);
+        else scrollToRunOutput(runBanner !== null && !runBanner.hidden ? runBanner : logDetails);
       } catch (error) {
         stopLogPoll();
+        if (logDetails) logDetails.open = true;
         showRunBanner('fail', '轮询中断', error instanceof Error ? error.message : String(error));
       } finally {
         logPollBusy = false;
@@ -1360,8 +2008,9 @@ if (typeof document !== 'undefined') {
     }
     byId('report-result')?.setAttribute('hidden', '');
     btnRun.disabled = true;
+    if (logDetails) logDetails.open = true;
     startRunStatus(Number(form.timeout));
-    // 输入即用：key 栏有值则随请求提交（服务端持久化到本会话），随后清空输入并回读真实状态；响应不含 key 值
+    // 输入即用：key 栏有值则随请求提交（服务端持久化到本会话），提交成功后才清空输入并回读状态；响应不含 key 值
     const typedKey = inputValue('f-key').trim();
     const payload = typedKey === '' ? form : { ...form, key: typedKey };
     let res;
@@ -1376,18 +2025,19 @@ if (typeof document !== 'undefined') {
       }
       return;
     }
-    if (typedKey !== '') {
-      if (byId('f-key')) byId('f-key').value = '';
-      await loadKeyStatus();
-    }
     if (!res.ok) {
       stopRunStatus();
       btnRun.disabled = false;
+      // 提交被拒（400/409/5xx）时保留用户刚输入的 Key，避免服务端未接收却清空输入框导致丢 key
       if (runError) {
         runError.textContent = String(res.data?.error ?? `HTTP ${res.status}`);
         runError.removeAttribute('hidden');
       }
       return;
+    }
+    if (typedKey !== '') {
+      if (byId('f-key')) byId('f-key').value = '';
+      await loadKeyStatus();
     }
     pollJob(res.data.id);
   });
@@ -2067,8 +2717,6 @@ if (typeof document !== 'undefined') {
         a.target = '_blank';
         a.rel = 'noopener';
         a.textContent = '打开 ↗';
-        a.style.color = '#6cb2ff';
-        a.style.fontSize = '12px';
         li.appendChild(a);
       }
       list.appendChild(li);

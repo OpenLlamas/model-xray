@@ -24,11 +24,14 @@ npm run build
 npm run ui       # 自动打开 http://127.0.0.1:8620（仅本机）
 ```
 
-1. 粘贴中转站的 **base-url** 和 **模型名**；
-2. **勾选**站方宣称的能力（视觉 / 工具调用 / 推理）、标称上下文、标称价格——价格只在想抓计费问题时填，声明越全探针跑得越深；
-3. 在页内 key 栏**粘贴 API key**，点「开始检测」。
+首屏只有 **接口地址、API Key、模型 ID** 三项和一个大按钮 **「一键检测」**（在「模型检测」标签页）：
 
-日志实时滚动，结束后评分卡原位渲染。报告落在 `reports/`，文件名 `report-<模型名>-<YYYY-MM-DD_HH-mm-ss>`，三份：`.md`（看这份）、`.html`、`.json`（原始证据）。一整轮通常只花几分钱。key 只存本地服务进程，绝不回显、不落日志。
+1. 填 **接口地址**、**API Key**（密码框）、**模型 ID**，点 **「一键检测」**。Key 不用先点「暂存 Key」：提交成功后才从密码框清空并存入本地服务进程内存；若服务端拒收（400 等）会保留你输入的 Key 方便修改。本地服务内存已有 Key 时密码框可留空复用；
+2. 想省事可展开默认折叠的 **「一键导入：粘贴 cURL 或配置文本」**：粘贴 cURL（bash/cmd/PowerShell 多行续行均可）、JSON（含 `env`）、`KEY=VALUE`/`export` 或一行「接口地址 Key 模型ID」，点「解析并填入」（或 `Ctrl/Cmd+Enter`）。它只在「模型检测」页解析并填入这三项（剥离 URL 的 query/hash/userinfo 与 `/chat/completions` 等后缀、跳过占位符 Key），**不自动发请求**，成功后清空粘贴原文；它不是网关渠道导入；
+3. 想加深检测再展开默认折叠的 **「高级设置」**：勾选站方明确宣称的视觉/工具/推理（Web 默认全不勾，传 `--expect none`，避免误伤）、标称上下文、计费单价与余额对账/公示倍率、参考端点与 `--fingerprint`、质量轮数（1–5，`--deep` 默认 3）、seed/超时/基线/仅预演等；
+4. 右上角 **「切换深色 / 切换浅色」** 切换主题：默认浅色，选择记忆在浏览器 `localStorage`（键 `mx-theme`），刷新不闪回浅色。
+
+**结果口径与日志**：运行时「任务实时输出与完整日志」自动展开并流式着色滚动（带中文探针阶段标签、已用时长/当前阶段提示），正常渲染出评分卡后自动收起并滚到结果；报告不可读或任务异常时保持展开。结果区展示大字 **「可信度总分：X」**、红黄绿结论横幅与一句话诚实结论：**只有 `fail` 挂「不通过」徽标、`unknown` 挂「未判定」，pass/warn 只给分数不设「通过」标签**；**异常要点置顶**（FAIL/WARN 徽标 + 探针名 + 结论 + 最多 12 条证据编号），下方才是分项表、默认折叠的计费指标摘要（含「计费与倍率」）、各探针指标明细、全部 findings/notes 及 `.md`/`.html`/`.json`/基线链接。结论优先读报告 JSON 的 `overall`：`fail` 红（exit 1）、`warn` 黄（**命令退出码仍可能是 0**，以分数与异常要点为准）、`pass` 绿；读不到 `overall` 才按退出码兜底。报告落在 `reports/`，文件名 `report-<模型名>-<YYYY-MM-DD_HH-mm-ss>`，三份：`.md`（看这份）、`.html`、`.json`（原始证据）。一整轮通常只花几分钱。Key 只存本地服务进程内存，绝不回显、不落日志，也不进默认折叠的「查看可复制的 CLI 命令」预览（预览不含 `--key`，走环境变量）。
 
 #### 方式 B：命令行（可选）
 
@@ -54,7 +57,7 @@ model-xray test --base-url https://your-relay.example.com/v1 --model gpt-4o --ye
 
 | 入口 | 用途 | 花费 |
 |---|---|---|
-| `npm run ui`（Web 控制台） | 表单化跑一次性检测：日志实时滚动，评分卡原位渲染，报告一键打开 | 只花探针钱（通常几分钱） |
+| `npm run ui`（Web 控制台） | 首屏三项（接口地址 / Key / 模型）+ 大按钮「一键检测」：浅/深主题切换、一键导入仅解析填表、日志与高级设置折叠、大字总分 + 异常要点置顶评分卡原位渲染 | 只花探针钱（通常几分钱） |
 | `model-xray test` | 一次性全维度审计，终端一条命令出报告 | 同上 |
 | `model-xray guard` | 本地透明代理，盯你的**真实客户端流量**逐请求打分、滚动对账 | 只转发你自己的流量 |
 | `model-xray pricing-watch` | 只读站点公开价表，倍率被偷偷改动即告警 | 零模型消耗、不需要 key |
@@ -99,7 +102,7 @@ model-xray test --base-url https://your-relay.example.com/v1 --model gpt-4o --ye
 
 **结果怎么读：**
 
-- 判定 = 退出码：**完成（只给分数）**（0）· **不通过**（1）· **用法错误 / 未得出结论**（2）。不设「可疑」结论档。
+- 判定 = 退出码：**完成（只给分数）**（0）· **不通过**（1）· **用法错误 / 未得出结论**（2）。不设「可疑」结论档。Web 评分卡优先按报告 `overall` 着色并给大字总分：**只有 `fail` 显示「不通过」徽标、`unknown` 显示「未判定」**，pass/warn 不设「通过」标签；`warn` 有告警信号但**退出码仍可能是 0**，须看分数与置顶异常要点。
 - 证据不足的维度标 `N/A` 并排除计分——绝不按 0 分算。
 - **不通过仅由两类实锤触发**：计费维度 fail（倍率/计量造假、乱收费）或身份维度 fail（明显换壳：自述族矛盾、基线指纹漂移）。其余情况的结论就是分数本身：「可信度总分 X/100」+ 分项分数。计费 / 能力 / 上下文 / 质量 / tokenizer / 专业统计指纹为 fail 或低于 40 触发**硬红线**（总分封顶 45）；能力被证伪封顶 60——都只压分数。
 - **参考差分是可选增强**：配置可信的同模型参考端点后，质量探针会同题集逐样本做首答配对比较；主端点比参考少对 ≥3 题且相对差距 ≥25%、且配对分歧通过 McNemar 精确检验（单侧 p ≤ 0.15）才升级为系统性差分。参考正确率 ≥90%、主端点 <60% 且 p ≤ 0.05 时质量封顶 45，其余系统性差距封顶 70；反向分歧会抬高 p 值、阻假定罪；单题差异只披露。tokenizer 探针另外比较 7 类固定语料的输入 token 增量向量，至少 5 类可比才给出分数；同一探针还会请求 `logprobs`，只比较首个非空白 token 的分布（两轮随机题同向才压分），端点不支持时只披露不扣分；logprob 指纹不依赖语料 usage，即使 tokenizer 语料不足也会尝试。另可选 `--fingerprint` 开启专业统计指纹：同模型参考端点成对采样随机数 1..100 分布（十位桶/100 桶双分辨率 JSD 置换检验 + 超额效应量 + 分族 Holm 校正 + 分半有向同期交互）并复用 logprob 分布/几何间隙；行为显著且 logprob 同步偏离或前后半段独立复现才判 fail，路由分裂 warn/fail 均要求主端点相对参考的正向交互显著（logprob 偏离不单独放行），参考端点自身显著漂移导致参考基线不稳时作 `insufficient` 披露且不扣分；解析率不足不扣分；无参考端点或模型名规范化后不一致直接 exit 2 且零请求。
@@ -133,7 +136,7 @@ model-xray test --base-url https://your-relay.example.com/v1 --model gpt-4o --ye
 | 你知道 | 加上 |
 |---|---|
 | 标称上下文窗口 | `--claimed-context 128000`（启用 needle 实测） |
-| 宣称能力 | `--expect vision,tool,thinking`（默认 `vision,tool`；都没宣称用 `none`） |
+| 宣称能力 | `--expect vision,tool,thinking`（CLI 默认 `vision,tool`，都没宣称用 `none`；**Web「高级设置」默认全不勾 = `none`**） |
 | 标称价格（每百万 tokens） | `--price-input 0.2 --price-output 0.7`（启用计费探针） |
 | 你所在分组的公示倍率 | `--expect-model-ratio 1.5 --expect-completion-ratio 4`（偏差 > 5% 判计费失败） |
 | 站点没有 `/api/pricing` | `--declared-price-page /pricing`（同源价格页，仅 warn 参照） |
@@ -148,7 +151,7 @@ model-xray test --base-url https://your-relay.example.com/v1 --model gpt-4o --ye
   --reference-base-url https://api.openai.com/v1 --reference-model gpt-4o
 ```
 
-参考模型默认与主模型相同；完整参考配置会把基准从 63 calls / 240600 input tokens 增加到 89 calls / 252600 input tokens（+26 calls；基准为默认 `--expect vision,tool`，`--expect none` 时是 58/84）。logprob 指纹另计：端点不支持时 +2 calls（91，`--expect none` 为 86）；支持且首轮一致时 +12（101/96）；首轮可疑并复测时最多 +24（113/108）。`--dry-run` 的预估计入 logprob 最坏情形 +24，因此显示 113 而非 89。logprob 只在主/参考模型规范化后完全同名时启用；日期钉版不同会跳过（避免拿不同快照当同模型）。`--fingerprint` 同样要求规范化后同名（仅允许 `openai/` 前缀、大小写、分隔符差异；`gpt-4o-2024-08-06` 这类日期钉版视为不同快照，CLI 直接 exit 2 零请求）。`--fingerprint` 另计：默认 64 样本/侧时 +140 calls（2×64 随机数配对 + 12 logprob 最坏），`--dry-run` 预估同步增加（`--expect none` 时参考配置 108 → 248 calls）；`--fingerprint-samples` 仅可缩小/扩大随机数配对部分。参考端点与密钥仅用于对照请求；WebUI 已提供参考端点 / 参考模型 / 专业统计指纹 / 样本数字段，参考 key 不进页面与命令串，须在启动控制台的终端设置 `MODEL_XRAY_REFERENCE_KEY` 由服务端继承注入。
+参考模型默认与主模型相同；完整参考配置会把基准从 63 calls / 240600 input tokens 增加到 89 calls / 252600 input tokens（+26 calls；基准为默认 `--expect vision,tool`，`--expect none` 时是 58/84）。logprob 指纹另计：端点不支持时 +2 calls（91，`--expect none` 为 86）；支持且首轮一致时 +12（101/96）；首轮可疑并复测时最多 +24（113/108）。`--dry-run` 的预估计入 logprob 最坏情形 +24，因此显示 113 而非 89。logprob 只在主/参考模型规范化后完全同名时启用；日期钉版不同会跳过（避免拿不同快照当同模型）。`--fingerprint` 同样要求规范化后同名（仅允许 `openai/` 前缀、大小写、分隔符差异；`gpt-4o-2024-08-06` 这类日期钉版视为不同快照，CLI 直接 exit 2 零请求）。`--fingerprint` 另计：默认 64 样本/侧时 +140 calls（2×64 随机数配对 + 12 logprob 最坏），`--dry-run` 预估同步增加（`--expect none` 时参考配置 108 → 248 calls）；`--fingerprint-samples` 仅可缩小/扩大随机数配对部分。参考端点与密钥仅用于对照请求；WebUI 默认折叠的「高级设置」里已提供参考端点 / 参考模型 / 专业统计指纹 / 样本数字段，参考 key 不进页面与命令串，须在启动控制台的终端设置 `MODEL_XRAY_REFERENCE_KEY` 由服务端继承注入。
 
 **复测 / 抓偷换**：保留首轮生成的 `reports/baseline-<模型名>-<时间>.json`，复测时加 `--baseline <该文件>` 对比指纹。
 
@@ -197,7 +200,7 @@ model-xray pricing-scan --base-url https://relay-a.example.com/v1 --base-url htt
 - 证据优先：每条结论都链到原始请求 / 响应证据；
 - 题集版本化：题库与 needle 带版本号，报告可复现。
 
-**状态**：v0.2.0，`test` / `guard` 可用；Web 控制台含「一次性检测」「历史报告」两页（API 聚合网关本版暂未上线）。尚未发布 npm，从源码运行。
+**状态**：v0.3.0，`test` / `guard` 可用；Web 控制台含「模型检测」「检测报告」两页（浅色默认、可切深色；API 聚合网关本版暂未上线）。尚未发布 npm，从源码运行。
 
 ---
 
@@ -221,11 +224,14 @@ npm run build
 npm run ui       # opens http://127.0.0.1:8620 (loopback only)
 ```
 
-1. Paste the station's base URL and model name.
-2. Tick what the station claims — capabilities, context window, prices (prices only when you want billing checks; the more you declare, the deeper the probes).
-3. Paste your API key into the key bar and click **Start**.
+In the **模型检测 (Model detection)** tab, the first screen has only **Base URL, API Key, Model ID** and one big **一键检测 (Run check)** button:
 
-The log streams live and the scorecard renders in place. Reports are written to `reports/` as `report-<model>-<YYYY-MM-DD_HH-mm-ss>.{md,html,json}`. A full run typically costs a cent or two. The key stays in the local server process only — never echoed, never logged.
+1. Fill those three fields and click **一键检测**. You do not need to click **暂存 Key** first: a typed key is sent with the run and cleared from the password box only after the server accepts it (kept in local server memory only; a rejected request such as HTTP 400 leaves it in the box). If server memory already has a key, you can leave the box empty.
+2. Optional **一键导入：粘贴 cURL 或配置文本** (collapsed by default): paste cURL (bash/cmd/PowerShell multiline), JSON (incl. `env`), `KEY=VALUE`/`export`, or one line `base-url key model` and click **解析并填入** (or `Ctrl/Cmd+Enter`). It **only parses and fills those three fields on the Model detection tab** (strips URL query/hash/userinfo and `/chat/completions`-style suffixes, skips placeholder keys), **never auto-sends requests**, and clears the pasted text after filling. It is not a gateway-channel import.
+3. Expand collapsed **高级设置 (Advanced settings)** only for deeper probes: tick capabilities the station actually claims (Web defaults to all three unchecked = `--expect none`), claimed context (context needle test runs only when filled), prices + balance reconciliation / public ratios, reference endpoint + `--fingerprint`, quality rounds (1–5; `--deep` defaults to 3), seed / timeout / baseline / dry-run.
+4. Top-right **切换深色 / 切换浅色** switches between the default **light** and **dark** theme, persisted in `localStorage` (`mx-theme`) and restored before paint.
+
+**Logs and result caliber:** the collapsed live-log panel auto-opens during the run with colored, phase-tagged streaming lines and elapsed/phase status; once a scorecard renders it collapses and scrolls to the result (stays open on abnormal termination or unreadable report data). Results show a large **可信度总分：X**, a red/yellow/green banner, and a one-line verdict: **only `fail` gets a「不通过」badge and `unknown` gets「未判定」— `pass`/`warn` never show a "pass" label**. **Top anomalies are pinned first** (FAIL/WARN badge + probe + message + up to 12 evidence ids), above the dimension table and collapsed billing summary (计费与倍率), per-probe metric tables, all findings/notes, and `.md`/`.html`/`.json`/baseline links. Banner state reads the report JSON's `overall` first: `fail` red (exit 1), `warn` yellow (**CLI exit code can still be 0** — trust the score and anomaly list), `pass` green; exit code is only the fallback when `overall` is unavailable. Reports are written to `reports/` as `report-<model>-<YYYY-MM-DD_HH-mm-ss>.{md,html,json}`. A full run typically costs a cent or two. The key stays in the local server process only — never echoed, never logged, never placed in the collapsed CLI command preview (which uses environment variables, no `--key`).
 
 **CLI (optional):**
 
@@ -238,13 +244,13 @@ export MODEL_XRAY_KEY='sk-your-key'    # bash / zsh
 model-xray test --base-url https://your-relay.example.com/v1 --model gpt-4o --yes
 ```
 
-(`npm link` after `npm run build` gives the short command; otherwise use `node dist/src/cli.js`. Exit codes: 0 pass/warn · 1 fail · 2 usage error or inconclusive.)
+(`npm link` after `npm run build` gives the short command; otherwise use `node dist/src/cli.js`. Exit codes: 0 completed without fail (pass or warn — warn can still exit 0) · 1 fail · 2 usage error or inconclusive.)
 
 ### 2. What it does
 
 | Entry point | Purpose | Cost |
 |---|---|---|
-| `npm run ui` (web console) | Form-driven one-shot audit: live log, in-place scorecard, report links | Only the probe run (typically cents) |
+| `npm run ui` (web console) | Three-field hero (Base URL / Key / Model ID) + big「一键检测」button: light/dark theme toggle, fill-only cURL paste import, collapsed advanced settings/logs/CLI preview, large-total scorecard with top-pinned anomalies and report links | Only the probe run (typically cents) |
 | `model-xray test` | One-shot full audit from the terminal | same |
 | `model-xray guard` | Local transparent proxy scoring your real client traffic per request | your own traffic only |
 | `model-xray pricing-watch` | Public rate-table watcher — alerts on silent markup changes | free, no key |
@@ -271,7 +277,7 @@ The score is a weighted geometric credibility total (0–100); every dimension i
 
 **How to read the result:**
 
-- Verdict / exit code: **completed, score-only** (0) · **fail** (1) · **usage error / inconclusive** (2). There is no middle suspicious verdict.
+- Verdict / CLI exit code: **completed, score-only** (0) · **fail** (1) · **usage error / inconclusive** (2). There is no middle suspicious verdict. The **web scorecard** prefers report `overall` for its banner and shows a large `可信度总分：X`: **only `fail` gets a「不通过」badge and `unknown` gets「未判定」** (`pass`/`warn` get no "pass" label); `warn` findings carry no fail-level conviction and **the command exit code can still be 0** — read the score and pinned anomalies.
 - Dimensions without sufficient evidence are marked `N/A` and excluded — never counted as 0.
 - Overall **fail** is triggered only by a billing- or identity-dimension `fail`; every other dimension affects the score, and any dimension at `fail` keeps the overall verdict out of `pass` (it degrades to `warn`). Billing / capability / context / quality / tokenizer / fingerprint at fail or below 40 hits a hard red line (total capped at 45); falsified capability caps at 60.
 - **Billing is shape-only by default:** all shape checks passing without absolute reconciliation passes at **85 with explicit disclosure** (uniform rescaling and inflated charges cannot be excluded by shape alone); absolute reconciliation passing raises it to 100.
@@ -297,9 +303,9 @@ Thresholds, question banks, and needles are versioned so reports stay reproducib
 
 ### 5. Advanced usage
 
-Know the station's claims? Add `--claimed-context 128000`, `--expect vision,tool,thinking`, `--price-input 0.2 --price-output 0.7`, `--expect-model-ratio 1.5 --expect-completion-ratio 4`, `--declared-price-page /pricing`; preview with `--dry-run`.
+Know the station's claims? Add `--claimed-context 128000`, `--expect vision,tool,thinking`, `--price-input 0.2 --price-output 0.7`, `--expect-model-ratio 1.5 --expect-completion-ratio 4`, `--declared-price-page /pricing`; preview with `--dry-run`. In the Web console these all sit inside the collapsed **高级设置 (Advanced settings)** panel (capabilities default to unchecked = `--expect none`, context needle runs only when claimed context is filled).
 
-**Reference-endpoint differential (CLI and WebUI):** if you have a trusted endpoint for the same model, add `--reference-base-url`, `--reference-api-key` (or `MODEL_XRAY_REFERENCE_KEY`), and optionally `--reference-model` (defaults to the audited model). This enables first-answer quality pairing, the tokenizer fingerprint, and the logprob first-token fingerprint. A fully configured reference run increases the baseline plan (default `--expect vision,tool`) from 63 calls / 240,600 input tokens to 89 calls / 252,600 input tokens (`--expect none`: 58 → 84); the quality-pairing portion scales with the question-bank rounds (12 calls + 12,000 input tokens per round), and the tokenizer side stays at 14 calls. The logprob fingerprint adds 2 calls when unsupported (91 total), 12 when supported and consistent (101 total), and up to 24 when a second confirmation round is needed (113 total); `--dry-run` counts that worst case, so it prints 113 rather than the 89-call tokenizer/quality base. Logprob runs only when the main and reference model names canonicalize to the same value, so different date-pinned snapshots are skipped and do not add the 24-call worst case to the estimate. `--deep` also raises the quality bank to 3 rounds (15 calls + up to 12 resample calls per round). `--fingerprint` is opt-in and adds `2×N + 12` calls (default N=64 → +140; with `--expect none`, a reference run goes from 108 to 248 calls, matching `--dry-run`); it requires a same-model reference endpoint and otherwise exits 2 with zero requests. WebUI exposes reference base URL / model, statistical fingerprint, and sample-count fields; the reference key is never entered or embedded in the page or command string — set `MODEL_XRAY_REFERENCE_KEY` in the console server's environment so it is inherited by the child process.
+**Reference-endpoint differential (CLI and WebUI):** if you have a trusted endpoint for the same model, add `--reference-base-url`, `--reference-api-key` (or `MODEL_XRAY_REFERENCE_KEY`), and optionally `--reference-model` (defaults to the audited model). This enables first-answer quality pairing, the tokenizer fingerprint, and the logprob first-token fingerprint. A fully configured reference run increases the baseline plan (default `--expect vision,tool`) from 63 calls / 240,600 input tokens to 89 calls / 252,600 input tokens (`--expect none`: 58 → 84); the quality-pairing portion scales with the question-bank rounds (12 calls + 12,000 input tokens per round), and the tokenizer side stays at 14 calls. The logprob fingerprint adds 2 calls when unsupported (91 total), 12 when supported and consistent (101 total), and up to 24 when a second confirmation round is needed (113 total); `--dry-run` counts that worst case, so it prints 113 rather than the 89-call tokenizer/quality base. Logprob runs only when the main and reference model names canonicalize to the same value, so different date-pinned snapshots are skipped and do not add the 24-call worst case to the estimate. `--deep` also raises the quality bank to 3 rounds (15 calls + up to 12 resample calls per round). `--fingerprint` is opt-in and adds `2×N + 12` calls (default N=64 → +140; with `--expect none`, a reference run goes from 108 to 248 calls, matching `--dry-run`); it requires a same-model reference endpoint and otherwise exits 2 with zero requests. WebUI's collapsed **Advanced settings** panel exposes reference base URL / model, statistical fingerprint, and sample-count fields; the reference key is never entered or embedded in the page or command string — set `MODEL_XRAY_REFERENCE_KEY` in the console server's environment so it is inherited by the child process.
 
 ```powershell
 $env:MODEL_XRAY_REFERENCE_KEY = 'sk-reference-key'
@@ -346,7 +352,7 @@ In short: `pricing-watch` tracks **one** station's public rate table over time (
 - Evidence over verdicts: every finding links the raw request/response evidence.
 - Versioned test sets: question banks and needles carry versions so reports stay reproducible.
 
-**Status**: v0.2.0 — `test` and `guard` work; the web console ships one-shot test + historical reports (the API-aggregation gateway is temporarily disabled). Not yet on npm; run from source.
+**Status**: v0.3.0 — `test` and `guard` work; the web console ships two visible tabs — 模型检测 (Model detection: three-field hero +「一键检测」, fill-only quick paste, collapsed advanced settings/logs/CLI preview, light/dark theme, large-total scorecard) and 检测报告 (Test reports) — while the API-aggregation gateway is temporarily disabled. Not yet on npm; run from source.
 
 ---
 

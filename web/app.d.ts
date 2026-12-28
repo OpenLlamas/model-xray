@@ -59,9 +59,23 @@ export interface RenderScorecardResult {
   error: string | null;
 }
 
+export interface QuickPasteResult {
+  /** 识别出的接口地址（已去 query/hash/userinfo 与 chat/completions 等端点后缀）；未识别为空串。 */
+  baseUrl: string;
+  /** 识别出的真实 API Key（占位符不填）；未识别为空串。 */
+  apiKey: string;
+  /** 识别出的模型 ID；未识别为空串。 */
+  model: string;
+  /** 本次识别到的字段中文名（按 接口地址 / API Key / 模型 ID 顺序）。 */
+  found: string[];
+  /** 完全未识别或空输入时的错误文案（绝不包含原文或 key）；至少识别一项时为 null。 */
+  error: string | null;
+}
+
 export interface WebApp {
   escapeHtml(s: string): string;
   buildCommand(input: BuildCommandInput): BuildCommandResult;
+  parseQuickPaste(text: unknown): QuickPasteResult;
   renderScorecard(jsonText: string): RenderScorecardResult;
   scrubSecrets(text: string, secrets: string[]): string;
   buildModelPrices(entries: ModelPriceEntry[]): BuildModelPricesResult;
@@ -78,6 +92,7 @@ export interface WebApp {
 }
 
 export function canonicalModelName(model: string): string;
+export function parseQuickPaste(text: unknown): QuickPasteResult;
 
 /** 价格编辑行（字段均为字符串，空串=未填）；alias 行来自模型清单。 */
 export interface ModelPriceEntry {

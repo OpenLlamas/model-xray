@@ -22,13 +22,14 @@ npm run build
 npm run ui       # auto-opens http://127.0.0.1:8620 (loopback only)
 ```
 
-In the page's **One-shot test** tab:
+In the page's **模型检测 (Model detection)** tab, the first screen has only **Base URL, API Key, Model ID** and one big **一键检测 (Run check)** button:
 
-1. **Paste** the station's base URL and model name.
-2. **Tick** what the station claims — capabilities (vision / tool calls / reasoning), claimed context window, claimed prices (enter prices only if you want the cost/rate checks; the more you declare, the deeper the probes run).
-3. **Paste** your API key into the key bar (kept in the local server process only, never echoed) and click **Start**: the CLI runs locally, the log streams live, and the scorecard renders in place.
+1. Fill **Base URL**, **API Key** (password box), and **Model ID**, then click **一键检测**. You do not need to click **暂存 Key** first: the typed key is submitted with the run and cleared from the input only after the server accepts it (kept in local server memory only, never echoed); if the server rejects the request (HTTP 400 etc.) the key stays in the box so you can fix and retry. If a key is already in server memory, you can leave the box empty.
+2. Optional **一键导入：粘贴 cURL 或配置文本** (collapsed by default): paste a cURL command (bash / cmd / PowerShell line continuations), JSON (including `env`), `KEY=VALUE` / `export`, or a single line `base-url key model`, then click **解析并填入** (or `Ctrl/Cmd+Enter`). It **only parses and fills those three fields on the Model detection tab** (strips URL query/hash/userinfo and `/chat/completions`-style suffixes, skips placeholder keys), **never auto-submits**, and clears the pasted text after a successful fill. It is not a gateway-channel import.
+3. Expand **高级设置 (Advanced settings)** (collapsed by default) only for deeper checks: tick capabilities the station actually claims (vision / tool / thinking are **all unchecked by default on the Web**, passing `--expect none`), claimed context window, claimed prices + balance reconciliation / public ratios, reference endpoint + `--fingerprint`, quality rounds (1–5; `--deep` defaults to 3), seed / timeout / baseline / dry-run.
+4. Use the top-right **切换深色 / 切换浅色** button to switch between the default **light** theme and **dark** theme; the choice is persisted in `localStorage` (`mx-theme`) and applied before first paint.
 
-Reports land in `reports/` as `report-<model>-<YYYY-MM-DD_HH-mm-ss>` (local time) in three formats: `.md` (read this one), `.html` (open in a browser), `.json` (raw evidence). A full run typically costs a cent or two. This path needs no `npm link` and no environment variable.
+**Logs and result caliber:** the collapsible log panel (任务实时输出与完整日志) opens automatically while running with colored, phase-tagged live lines and elapsed/phase status; once a scorecard renders it collapses and scrolls to the result (it stays open on abnormal termination or unreadable report data). The result shows a large **可信度总分：X**, a red/yellow/green banner, and a one-line verdict: **only `fail` gets a「不通过」badge and `unknown` gets「未判定」— `pass`/`warn` show the score without a "pass" label**. **Top anomalies come first** (FAIL/WARN badge + probe + message + up to 12 evidence refs), followed by the dimension table and collapsed billing summary (计费与倍率), per-probe metric tables, all findings/notes, and `.md`/`.html`/`.json`/baseline links. Overall state reads the report JSON's `overall` first: `fail` red (exit 1), `warn` yellow (**CLI exit code can still be 0** — trust the score and anomaly list), `pass` green; exit code is only a fallback when `overall` is unavailable. Reports land in `reports/` as `report-<model>-<YYYY-MM-DD_HH-mm-ss>` (local time) in three formats: `.md` (read this one), `.html` (open in a browser), `.json` (raw evidence). A full run typically costs a cent or two. Keys never enter logs or the collapsed CLI command preview (the preview uses environment variables, no `--key`). This path needs no `npm link` and no environment variable.
 
 ### CLI usage (optional)
 
@@ -56,12 +57,12 @@ model-xray test \
 
 `npm link` (optional, after `npm run build`) gives you the short `model-xray` command; if npm refuses due to permissions, replace `model-xray` with `node dist/src/cli.js` everywhere. Exit code: `0` pass/warn · `1` fail · `2` usage error or inconclusive run (no scorable conclusion).
 
-Know something about the station? Add it — unknown extras are simply skipped (the same fields are form fields in the web console):
+Know something about the station? Add it — unknown extras are simply skipped (these fields live inside the web console's collapsed **高级设置 / Advanced settings** panel):
 
 | You know | Add to the command |
 |---|---|
 | advertised context window (e.g. 128000) | `--claimed-context 128000` — enables the needle test |
-| advertised capabilities | `--expect vision,tool,thinking` (default `vision,tool`; use `--expect none` if none claimed) |
+| advertised capabilities | `--expect vision,tool,thinking` (CLI default `vision,tool`; use `--expect none` if none claimed; **Web form defaults to all three unchecked = `--expect none`**) |
 | advertised price per 1M tokens | `--price-input 0.2 --price-output 0.7` — enables the claimed-vs-published price check (1× when equal) and the probe cost estimate |
 | your group's public ratios | `--expect-model-ratio 1.5 --expect-completion-ratio 4` — anchors the declared ratios read from `/api/pricing` (a > 5% mismatch fails billing) |
 | a price page when `/api/pricing` is missing | `--declared-price-page /pricing` — same-origin path or same-origin absolute URL; the scraped price is a low-trust hint (warn-only, never a fail) |
@@ -110,7 +111,7 @@ model-xray pricing-scan --base-url https://relay.example.com/v1 --pricing-endpoi
 
 ### How to read the result
 
-- **Verdict** (also the exit code): 完成 score-only (0) · 不通过 fail (1) · usage error / 未得出结论 (2). There is no middle "suspicious" verdict.
+- **Verdict** (CLI exit code): 完成 score-only (0) · 不通过 fail (1) · usage error / 未得出结论 (2). There is no middle "suspicious" verdict. The **web scorecard** prefers the report JSON's `overall` for its red/yellow/green banner and shows a large `可信度总分：X`: **only `fail` gets a「不通过」badge and `unknown` gets「未判定」** (`pass`/`warn` get no "pass" badge); `warn` means warning-level findings without a fail-level conviction and **its command exit code can still be 0** — read the score and the pinned anomaly list, not exit code alone.
 - Dimensions without enough evidence are marked `N/A` and excluded from scoring — never counted as 0.
 - **Scoring**: a weighted geometric credibility total (0–100): billing 25 / quality 25 / identity 15 / context 15 / capability 10 / tokenizer 5 / fingerprint 5 (opt-in `--fingerprint`); TTFT is observation-only and never scored. Overall fail is triggered **only** by a billing-dimension `fail` (ratio/metering fraud, overcharging) or an identity-dimension `fail` (obvious re-labeling: self-described family mismatch, baseline fingerprint drift); everything else just shows the score ("credibility total X/100" plus per-dimension scores). Billing / capability / context / quality / tokenizer / fingerprint at fail or below 40 hit a **hard red line** (credibility total capped at 45); a falsified capability (advertised capability measured wrong or explicitly refused) caps the credibility total at 60 — both are score effects only.
 - **Quality caliber (probeset v0.3.0, metricVersion pass1)**: 12 main questions span 7 deterministic categories (multi-step arithmetic, code evaluation, exact substring counting, sequence/quantity reasoning, even/odd logic, instruction following, JSON data) plus 3 controls; per-category diagnostics are reported as `category_<name>`. The primary metric is **pass@1** (first-answer accuracy); a temperature 0.7 resample is evidence only (`main_recovered`), never a scoring boost. A `pass` requires pass@1 ≥0.9 **and** main-question coverage ≥0.9 — empty bodies and failed requests leave the denominator but make 10/10-plus-2-empty a warn 83, not a pass 100. A first answer below 0.6 that the resample rescues stays warn with the score based on pass@1 alone (no 80-point whitewash cap). A `fail` requires pass@1 <0.6, two-chance accuracy <0.6, **and** a Wilson 95% upper bound <0.6; weak samples stay warn with an explicit “expand the sample” note. Baseline carries `metricVersion: 'pass1'` plus `samples`; compare only same-round baselines, and use the displayed Fisher exact p-value before accepting a quality drift.
@@ -176,7 +177,7 @@ The three `--reference-*` flags are available in both CLI and WebUI (WebUI's ref
 | guard: client receives `401` | the client's API key must EXACTLY equal `MODEL_XRAY_KEY`; mismatched requests are rejected locally, never forwarded |
 | guard: port already in use | `--port 8622` (default 8621) |
 | cost dimension shows `N/A` / `skipped` | the station has no one-api style balance endpoint, or no `--price-input/--price-output` was given — reconciliation degrades to token-only stats, which is normal |
-| a capability item fails but the station never claimed it | only put capabilities the station actually advertises into `--expect` (default `vision,tool`); drop the rest or use `--expect none` |
+| a capability item fails but the station never claimed it | only put capabilities the station actually advertises into `--expect` (CLI default `vision,tool`; Web form defaults to all unchecked = `--expect none`); drop the rest or use `--expect none` |
 | the endpoint answers 400 mentioning `temperature` | some gateways/models reject the parameter; the client automatically re-sends once without it and discloses `temperatureDropped` in the evidence — the audit proceeds normally and the param-validation rejection is not billed, so it never contaminates billing evidence |
 | several dimensions *undetermined* with a headline mentioning "端点/网关拒绝" (endpoint/gateway rejected) | the endpoint was overloaded or rate-limited at that moment (e.g. HTTP 503 system cpu overloaded) — requests never entered inference; the report notes aggregate the failure share. Re-run at a quieter time; the tool does not disguise endpoint failures as model problems |
 | web console: saving the key returns `403` mentioning `x-model-xray-token` | the page's session token no longer matches the server (the console was restarted). The console recovers by itself: it re-fetches `/`, takes the new token and retries the request once. If it still fails, refresh the page (Ctrl+R). The token is persisted in `tmp/console-token` (gitignored) so a normal restart keeps already-open tabs working |
@@ -241,9 +242,9 @@ Two problems dominate the relay market, and both are designed to be invisible:
 - **Faking (model swap / lighter variant)** — the relay serves a lighter sibling from the same family in place of the flagship: e.g. `glm-5.3-flash` standing in for `glm-5.3`. The docs, the self-reported model name, and everyday answers all look right, so it is nearly impossible to notice in normal use; only probes that compare the requested model against the endpoint's self-described identity / answer fingerprints catch it.
 - **Hidden rate markup** — sticker prices look normal while the billing backend quietly applies a modest multiplier (e.g. 1.5×): no single bill looks alarming, so eyeballing statements never catches it; only an absolute check — measured spend ÷ (claimed price × self-reported usage) — produces a verdict.
 
-Best run from the web console (see "Web console" below): tick the claimed capabilities and enter the claimed prices in the form — the more you declare, the deeper the probes run, and page checkboxes avoid the CLI format mistakes (missing items, typos, wrong separators) that can skew the audit: a wrongly-ticked or missing capability makes its probes pass as "unclaimed" or misfire. Cost verification only turns on once you enter the claimed prices; catching a rate markup requires them.
+Best run from the web console (see "Web console" below): expand **高级设置 (Advanced settings)** to tick only the capabilities the station actually claims and enter the claimed prices — the more you declare, the deeper the probes run, and page checkboxes avoid the CLI format mistakes (missing items, typos, wrong separators) that can skew the audit: a wrongly-ticked or missing capability makes its probes pass as "unclaimed" or misfire (Web leaves all three unchecked by default = `--expect none`). Cost verification only turns on once you enter the claimed prices; catching a rate markup requires them.
 
-Real case (scorecard below, from `reports/report-glm-5.3-2026-10-20_03-25-22`): a relay served `glm-5.3-flash` in place of `glm-5.3` and set the rate to 1.5×. One "Start test" run caught it: all 6 identity probes echoed back a different model (requested `glm-5.3`, upstream echoed `glm-5.3-flash` — suspected swap/channel change), the measured rate came out 1.5 > 1.5 claimed (fail, capped at 30), plus 32/62 empty non-streaming bodies as further evidence — final score 45 · fail (billing hard red line caps the total). The sticker prices on the page looked perfectly normal; without entering them and actually measuring, nothing would have surfaced.
+Real case (scorecard below, from `reports/report-glm-5.3-2026-10-20_03-25-22`): a relay served `glm-5.3-flash` in place of `glm-5.3` and set the rate to 1.5×. One "一键检测" run caught it: all 6 identity probes echoed back a different model (requested `glm-5.3`, upstream echoed `glm-5.3-flash` — suspected swap/channel change), the measured rate came out 1.5 > 1.5 claimed (fail, capped at 30), plus 32/62 empty non-streaming bodies as further evidence — final score 45 · fail (billing hard red line caps the total). The sticker prices on the page looked perfectly normal; without entering them and actually measuring, nothing would have surfaced.
 
 ![Case: `glm-5.3-flash` standing in for `glm-5.3` with a 1.5× markup — score 45/100, fail (endpoint redacted)](audit-case-glm-5.3.png)
 
@@ -255,17 +256,18 @@ Only the first character `x` and the trailing `1` of the endpoint host remain vi
 
 `npm run ui` starts a local server on <http://127.0.0.1:8620> (loopback only; auto-opens the browser) and turns the page into a real detection entry point with two tabs (the API aggregation tab is temporarily hidden — pending a later iteration; see below):
 
-1. **One-shot test** — set every parameter in the page (endpoint / model / claimed context / expected capabilities / seed / baseline …), enter your API key in the key bar inside this tab (kept in the server's memory only, never echoed; typing it and hitting start is enough), then click start: the CLI runs locally and its log streams into the page; when it finishes the scorecard renders in place with links to the md/html/json artifacts. Model detection is on by default (identity / quality / capability / context / TTFT); cost reconciliation is optional and only enabled when you enter the station's claimed prices. The billing section of the form also takes your group's public `model_ratio` / `completion_ratio`, the site's `quota_per_unit`, and a same-origin price page for stations without `/api/pricing`; the rendered scorecard then shows a **billing & ratios** block (declared vs measured ratio, group discount, quota→USD factor, spend delta, money-check state) plus a collapsible full metrics table per probe, so `N/A` is explained rather than silently blank.
+1. **模型检测 (Model detection)** — first screen shows only Base URL, API Key (password box), Model ID and the big **一键检测** button, plus collapsed **一键导入：粘贴 cURL 或配置文本** (fill-only paste parser for this form, never auto-runs, not a channel import), collapsed **高级设置** (claimed context / capabilities — all unchecked by default = `--expect none` — / prices, balance reconciliation, public ratios, `quota_per_unit`, reference endpoint & `--fingerprint` / sample counts / seed / timeout / baseline / dry-run), collapsed **任务实时输出与完整日志** (auto-opens during run, auto-collapses when a scorecard renders; stays open on failure/unreadable report), and collapsed **查看可复制的 CLI 命令** (no `--key`, env-var key). Key typed into the key bar is sent with `/api/test` and kept in server memory only (never echoed, logged, or put into the command preview); clicking **一键检测** runs the CLI locally. Default probes cover identity, quality, billing token-shape, and TTFT; the context needle test runs only when claimed context is entered, and capability probes run only for ticked claims (unticked items are excluded from the scoring denominator). The entered-vs-public price ratio check enables when input+output prices are entered, and balance-delta reconciliation enables with `余额对账`. The scorecard shows a large `可信度总分：X`, a one-line verdict (`不通过` badge only for `fail`, `未判定` for `unknown`, no `通过` badge), top-pinned anomalies (up to 12 evidence ids shown inline), the dimension table, a collapsed **计费指标摘要（点击展开）** containing **计费与倍率** (with `N/A` reasons explained), collapsed per-probe full metrics, collapsed findings/notes, and md/html/json/baseline links. Banner color prefers report `overall` (`fail` red, `warn` yellow — CLI exit may still be 0, `pass` green) and falls back to exit code only when `overall` cannot be read.
 2. **API aggregation & live monitoring — temporarily disabled in this version (pending a later iteration)** — the tab is hidden and every console `/api/gateway/*` endpoint returns 503; the implementation stays in place behind a feature flag. Designed behavior for when it ships: start a local multi-channel gateway in four steps: ① configure channels (name / protocol — Unified relay, OpenAI-compatible, or Anthropic Messages — / base URL / API key) and build each channel's model list by one-click probing the upstream `/models` endpoint (the request is made by the local server; the key never leaves your machine) or adding model rows manually (upstream model + optional public alias); optionally attach per-model prices (input/output per million tokens, optional cached-read rate, optional >threshold second tier) to track per-model cost; ② click **Start local API** to get the access address and the page-issued virtual client key; ③ watch every channel's live usage (requests, prompt/completion/cached tokens, cost) and anomaly alerts; ④ point your client at the address with the virtual key. Channel configuration lives in the console process, so it survives gateway stops/starts and can be prepared before starting (still lost if the console process itself exits). Data plane: OpenAI-compatible channels serve `chat/completions` + `responses` + `models`; Anthropic-compatible channels serve `messages` + `messages/count_tokens` (auth via `x-api-key` or Bearer); Unified-relay channels accept all of the above and forward each request in the format the client used — ideal for relays that speak both OpenAI and Anthropic formats, no need to distinguish them. One alias routes to exactly one channel with no retry/fallback/failover; a 3xx upstream response is rejected, and channel keys never touch disk or logs. Every forwarded request is recorded in a local ledger (`reports/gateway-ledger.db`, metadata only) and the console shows live usage plus anomaly alerts (model self-ID mismatch / error rate / truncation / usage anomalies / high TTFT) — see "API gateway: observability & data guarantees" below.
-3. **Historical reports** — list everything under `reports/`, render any `report-*.json` scorecard in-page, open md/html in a new tab.
+3. **检测报告 (Test reports)** — list everything under `reports/`: baseline files carry a `基线 ·` prefix in metadata and an **打开 ↗** link only; `report-*.json` files can be clicked by filename to render the scorecard in-page (same renderer as one-shot results), and md/html open in a new tab.
 
 Notes:
 
+- Theme: light by default; the top-right **切换深色 / 切换浅色** button toggles `data-theme` and persists `light`/`dark` in `localStorage` under `mx-theme` (an inline `<head>` script restores it before paint to avoid a flash). Keep animations respectful of `prefers-reduced-motion`.
 - The `guard` transparent proxy is CLI-only (see "Guard" above): it requires the client key to equal `MODEL_XRAY_KEY` exactly and keeps running outside the console; the console no longer starts or stops it. It is also the only live-monitoring path for now: API aggregation (and the in-console live usage/alert panels) is temporarily disabled in this version.
 - The server binds to 127.0.0.1 only; every mutating API call requires a session token injected into the page (persisted in `tmp/console-token`, gitignored, so a restart keeps already-open tabs working). Report files are served from `reports/` with an extension whitelist, path-traversal protection, a 32 MB size cap, and a sandboxed CSP (a report is same-origin with the console, so it must not be able to script or read the console's token).
-- The console's `baseline` field only accepts a `.json` file inside this repository (relative path or in-repo absolute path; UNC/network paths are refused) — the console hands the path to a local subprocess, so it must never be able to point at arbitrary files on the machine.
-- The key lives in the local server process (or your env `MODEL_XRAY_KEY`); it is never written to logs (secrets are masked) and never appears in any command preview. The key bar lives in the one-shot-test tab only.
-- The old purely-static shell is gone; the page still degrades to a read-only notice (with a copyable command preview) if opened without the local server.
+- The console's `baseline` field only accepts a `.json` file inside this repository (relative path or in-repo absolute path; UNC/network paths are refused) — the console hands the path to a local subprocess, so it must never be able to point at arbitrary files on the machine. Report `out` must stay inside the repository and cannot equal the repository root itself (`400` otherwise; the key you just typed is preserved on rejection).
+- The key lives in the local server process memory (or your env `MODEL_XRAY_KEY`); page-entered keys are memory-only and cleared on server restart (`keyConfigured:false` in `/api/status`). It is never written to logs (secrets are masked) and never appears in any command preview. The key bar and quick-import parser live in the Model detection tab only.
+- Opening the HTML without the local server shows an offline banner (a copyable command preview still renders); detection and report lists require `npm run ui`.
 
 ### API gateway: observability & data guarantees
 
@@ -288,7 +290,7 @@ The local API gateway (Web console tab 2) records every forwarded request into a
 
 ### Status
 
-v0.2.0 — `test` and the P2 `guard` proxy (CLI-only) are functional, and in-repo you also get the executable web console (`npm run ui`) with two tabs: one-shot test and historical reports. The local API gateway (multi-channel model-alias routing, no retry/fallback yet; OpenAI-compatible + Anthropic Messages + Unified-relay protocols incl. the OpenAI Responses format; optional per-model prices with cost stats; the local ledger, live usage stats and anomaly alerts from S1–S3) is implemented but **temporarily disabled in this version** (console tab hidden, `/api/gateway/*` returns 503) — it will return in a later iteration. Not yet published to npm: run from source (see Quick start); after publishing, `npx model-xray` works out of the box. This repository hosts the CLI and the versioned test assets; audit reports are generated locally under `reports/` and stay out of git (runtime data, .gitignore).
+v0.3.0 — `test` and the P2 `guard` proxy (CLI-only) are functional, and in-repo you also get the executable web console (`npm run ui`) with two visible tabs: 模型检测 (Model detection — three-field hero, fill-only quick paste, collapsed advanced settings/logs/CLI preview, light/dark theme, large-total scorecard) and 检测报告 (Test reports). The local API gateway (multi-channel model-alias routing, no retry/fallback yet; OpenAI-compatible + Anthropic Messages + Unified-relay protocols incl. the OpenAI Responses format; optional per-model prices with cost stats; the local ledger, live usage stats and anomaly alerts from S1–S3) is implemented but **temporarily disabled in this version** (console tab hidden, `/api/gateway/*` returns 503) — it will return in a later iteration. Not yet published to npm: run from source (see Quick start); after publishing, `npx model-xray` works out of the box. This repository hosts the CLI and the versioned test assets; audit reports are generated locally under `reports/` and stay out of git (runtime data, .gitignore).
 
 ## 中文
 
@@ -306,13 +308,16 @@ npm run build
 npm run ui       # 自动打开 http://127.0.0.1:8620（仅本机回环）
 ```
 
-在「一次性检测」标签页里：
+在「模型检测」标签页里，首屏只有 **接口地址、API Key、模型 ID** 三项和一个大按钮 **「一键检测」**：
 
-1. **粘贴**中转站的 base-url 和模型名；
-2. **勾选**站方宣称的能力（视觉 / 工具调用 / 推理）、标称上下文窗口、标称价格（价格只有想抓计费问题时才需要填；声明得越全，探针跑得越深）。「计费校验」区还可以填你所在分组的公示 `model_ratio` / `completion_ratio`、站点 `quota_per_unit`、以及无 `/api/pricing` 时的同源价格页；评分卡会多出「计费与倍率」块（公示 vs 实扣倍率、分组折扣、quota→USD 系数、余额扣费差值、金额核验状态），每个探针另有可折叠的完整指标明细——`N/A` 会连同原因一起显示，而不是一片空白；
-3. **粘贴** API key 到本页 key 栏（只存本地服务进程、绝不回显），点「开始检测」：CLI 在本机真实运行，日志实时流式滚动，评分卡原位渲染。质量题集轮数也可在表单配置（1–5；留空默认 1，勾选「增强样本」默认 3）。「专业统计指纹」区还可填参考端点 Base URL、参考模型（可选）、勾选 `--fingerprint` 与样本数（20–400）；参考端点密钥不进入页面与命令串，须在启动控制台的终端设置 `MODEL_XRAY_REFERENCE_KEY` 由服务端注入子进程（未设置时实际运行由 CLI 以 exit 2 提示，`--dry-run` 可先预估费用）。
+1. 填 **接口地址**、**API Key**（密码框）、**模型 ID**，点 **「一键检测」**。Key 不必先点「暂存 Key」：随本次请求提交、服务端接收成功后才从密码框清空并存入本地服务进程内存（绝不回显）；若被服务端拒绝（如 400）会保留你刚输入的 Key。本地服务内存已有 Key 时密码框可留空复用；
+2. 可选 **「一键导入：粘贴 cURL 或配置文本」**（默认折叠）：粘贴 cURL（bash/cmd/PowerShell 多行续行）、JSON（含 `env`）、`KEY=VALUE`/`export` 或一行「接口地址 Key 模型ID」，点「解析并填入」（或 `Ctrl/Cmd+Enter`）。它**只在「模型检测」页解析并填入这三项**（剥掉 URL 的 query/hash/userinfo 与 `/chat/completions` 等后缀，跳过占位符 Key），**绝不自动发请求**，填入成功后清空粘贴原文；它不是网关渠道导入；
+3. 需要更深探针再展开 **「高级设置」**（默认折叠）：站方明确宣称的视觉/工具/推理（Web 默认全不勾，传 `--expect none`）、标称上下文窗口（填了才跑上下文 needle 实测）、标称单价与「余额对账」/公示 `model_ratio`/`completion_ratio`/`quota_per_unit`/同源价格页、参考端点 Base URL/参考模型/`--fingerprint` 与样本数（20–400）、质量轮数（1–5；留空默认 1，勾「增强样本」默认 3）、seed/超时/基线/仅预演。参考端点密钥不进页面与命令串：须在启动控制台的终端设 `MODEL_XRAY_REFERENCE_KEY` 由服务端注入子进程（未设时实跑由 CLI 以 exit 2 提示，`--dry-run` 可先预估）；
+4. 右上角 **「切换深色 / 切换浅色」**：默认浅色主题，切换后写入 `localStorage`（键 `mx-theme`），刷新页面无闪烁恢复。
 
-报告落盘到 `reports/`，文件名主干 `report-<模型名>-<YYYY-MM-DD_HH-mm-ss>`（本地时间）三份：`.md`（看这份）、`.html`（浏览器打开）、`.json`（原始证据）。一整轮通常只花几分钱。此路径无需 `npm link`、无需环境变量。
+**日志与结果口径**：「任务实时输出与完整日志」（默认折叠）运行时自动展开并流式着色滚动（中文探针阶段标签、已用时长/当前阶段）；评分卡成功渲染后自动收起并滚到结果，任务异常或报告不可读时保持展开。结果区给大字 **「可信度总分：X」**、红黄绿横幅与一句话结论：**只有 `fail` 显示「不通过」徽标、`unknown` 显示「未判定」，pass/warn 不贴「通过」标签**；**异常要点置顶**（FAIL/WARN 徽标 + 探针 + 结论 + 最多 12 条证据编号），下方是探针分项表、默认折叠的「计费指标摘要（点击展开）」（内含「计费与倍率」块：公示 vs 实扣倍率、分组折扣、quota→USD 系数、余额扣费差值、金额核验状态，`N/A` 附原因）、各探针折叠指标明细（`_json` 原始串不刷表格）、折叠的全部 findings/notes 以及 md/html/json/基线链接。横幅优先读报告 JSON 的 `overall`：`fail` 红（exit 1）、`warn` 黄（**命令退出码仍可能是 0**，以分数与异常要点为准）、`pass` 绿；读不到 `overall` 才按退出码兜底。
+
+报告落盘到 `reports/`，文件名主干 `report-<模型名>-<YYYY-MM-DD_HH-mm-ss>`（本地时间）三份：`.md`（看这份）、`.html`（浏览器打开）、`.json`（原始证据）。一整轮通常只花几分钱。Key 不进日志与默认折叠的「查看可复制的 CLI 命令」预览（预览不含 `--key`，走环境变量）。此路径无需 `npm link`、无需环境变量。
 
 ### 命令行运行（可选）
 
@@ -340,12 +345,12 @@ model-xray test \
 
 `npm run build` 之后可选 `npm link` 拿到短命令 `model-xray`（npm 报权限错误则把 `model-xray` 换成 `node dist/src/cli.js`）。退出码：`0` 完成（未触发不通过，只给分数）· `1` 不通过 · `2` 用法错误或未得出结论。
 
-知道站方什么就补什么，不知道的项自动跳过（这些字段在 Web 控制台里都是表单项）：
+知道站方什么就补什么，不知道的项自动跳过（这些参数都在 Web 控制台默认折叠的「高级设置」里）：
 
 | 你知道 | 加上 |
 |---|---|
-| 标称上下文窗口（如 128000） | `--claimed-context 128000` —— 启用 needle 实测 |
-| 宣称能力 | `--expect vision,tool,thinking`（默认 `vision,tool`；都没宣称用 `--expect none`） |
+| 标称上下文窗口（如 128000） | `--claimed-context 128000` —— 启用 needle 实测（不填则上下文项跳过、不计入分母） |
+| 宣称能力 | `--expect vision,tool,thinking`（CLI 默认 `vision,tool`，都没宣称用 `--expect none`；Web 高级设置默认全不勾 = `none`） |
 | 标称价格（每百万 tokens） | `--price-input 0.2 --price-output 0.7` —— 启用录入价/当前公示价核对（一致=1×）与计费探针费用 |
 | 你所在分组的公示倍率 | `--expect-model-ratio 1.5 --expect-completion-ratio 4` —— 锚定 `/api/pricing` 读到的公示倍率（偏差 > 5% 判计费失败） |
 | 站点没有 `/api/pricing` 但有价格页 | `--declared-price-page /pricing` —— 同源路径或同源绝对 URL；抓到的价格是低信任参照（仅 warn，不产生 fail） |
@@ -451,7 +456,7 @@ model-xray pricing-scan --base-url https://relay.example.com/v1 --pricing-endpoi
 | `--http-retries <n>` | 端点/网关层 429/503 拒绝时的每请求重试次数（整数 [0, 6]，默认 2）——与 `--retries`（200 空正文重试）分开计预算。此类请求未进入推理、通常不计费，因此**不污染**计费证据；其余 HTTP 可重试状态（408/409/500/502/504）仍按「可能已计费」判污染并作废实扣倍率；客户端对超时/网络错误（status=0）单次尝试即返回、绝不自动重试（避免对可能已执行计费的请求盲目重发，需要重试请调大 `--timeout` 或重跑整轮）。运行级重试总预算（24）限制端点整体过载时的重试放大 |
 | `--out <dir>` | 报告输出目录（缺省 `reports`） |
 
-三个 `--reference-*` 参数在 CLI 与 WebUI 均可用（WebUI 提供参考端点 / 参考模型输入框；参考 key 不进页面与命令串，只从服务端环境变量 `MODEL_XRAY_REFERENCE_KEY` 继承注入子进程）；它们与历史报告计数对比 `--token-reference <path>` 不同。完整参考配置会在基准计划上新增 26 calls（质量 12 + tokenizer 14）；其中质量配对部分随 `--quality-samples` 轮数扩大（每多一轮 +12 calls、+12,000 输入 tokens），tokenizer 侧恒为 14 calls。logprob 指纹另计：第一对请求兼作能力探测，端点不支持时 +2 calls 即提前退出；支持时第一轮 12 calls，首轮可疑再复测一轮 +12 calls（logprob 两轮合计最多 24）。logprob 要求主/参考模型规范化后完全同名，日期钉版不同会跳过；`--dry-run` 仅在主/参考模型规范化同名时才把 24 calls 的最坏情形计入预估（`--dry-run` 可省略参考 key 以预览参考配置费用，此时 stderr 会提示实跑须补 `--reference-api-key` / `MODEL_XRAY_REFERENCE_KEY`；库调用缺 key 时 runner 不发参考请求）。`--fingerprint` 同样要求规范化同名（允许 `openai/` 前缀、大小写、分隔符差异；日期钉版如 `gpt-4o-2024-08-06` 视为不同模型，CLI exit 2 零请求；探针内部遇到不一致也返回 insufficient 零请求）。完整参考配置最多新增 50 calls（26 + 24；其中 24 次 logprob 为 `max_tokens=2` 短请求，质量与 tokenizer 调用按各自探针预算）。`--fingerprint` opt-in 另加 `2×N + 12` 逻辑 calls（默认 N=64 → +140，N=400 → +812；`--expect none` 时参考配置 108 → 248，与 `--dry-run` 一致；`--dry-run` 预估口径与 CLI 提示「不含输出与重试」一致，不含 HTTP 重试与 400 去 temperature 重发。一次性 `test --fingerprint` 沿用 runner 客户端重试设置，物理请求会随重试增加；`guard --stat-fingerprint-minutes` 已关闭重试，其物理上界见下文 `4*N+24`，N=64 → ≤280、N=400 → ≤1624）。
+三个 `--reference-*` 参数在 CLI 与 WebUI 均可用（WebUI 默认折叠的「高级设置」内提供参考端点 / 参考模型输入框；参考 key 不进页面与命令串，只从服务端环境变量 `MODEL_XRAY_REFERENCE_KEY` 继承注入子进程）；它们与历史报告计数对比 `--token-reference <path>` 不同。完整参考配置会在基准计划上新增 26 calls（质量 12 + tokenizer 14）；其中质量配对部分随 `--quality-samples` 轮数扩大（每多一轮 +12 calls、+12,000 输入 tokens），tokenizer 侧恒为 14 calls。logprob 指纹另计：第一对请求兼作能力探测，端点不支持时 +2 calls 即提前退出；支持时第一轮 12 calls，首轮可疑再复测一轮 +12 calls（logprob 两轮合计最多 24）。logprob 要求主/参考模型规范化后完全同名，日期钉版不同会跳过；`--dry-run` 仅在主/参考模型规范化同名时才把 24 calls 的最坏情形计入预估（`--dry-run` 可省略参考 key 以预览参考配置费用，此时 stderr 会提示实跑须补 `--reference-api-key` / `MODEL_XRAY_REFERENCE_KEY`；库调用缺 key 时 runner 不发参考请求）。`--fingerprint` 同样要求规范化同名（允许 `openai/` 前缀、大小写、分隔符差异；日期钉版如 `gpt-4o-2024-08-06` 视为不同模型，CLI exit 2 零请求；探针内部遇到不一致也返回 insufficient 零请求）。完整参考配置最多新增 50 calls（26 + 24；其中 24 次 logprob 为 `max_tokens=2` 短请求，质量与 tokenizer 调用按各自探针预算）。`--fingerprint` opt-in 另加 `2×N + 12` 逻辑 calls（默认 N=64 → +140，N=400 → +812；`--expect none` 时参考配置 108 → 248，与 `--dry-run` 一致；`--dry-run` 预估口径与 CLI 提示「不含输出与重试」一致，不含 HTTP 重试与 400 去 temperature 重发。一次性 `test --fingerprint` 沿用 runner 客户端重试设置，物理请求会随重试增加；`guard --stat-fingerprint-minutes` 已关闭重试，其物理上界见下文 `4*N+24`，N=64 → ≤280、N=400 → ≤1624）。
 
 ### 出错了怎么办
 
@@ -461,12 +466,14 @@ model-xray pricing-scan --base-url https://relay.example.com/v1 --pricing-endpoi
 | guard：客户端收到 `401` | 客户端 key 必须与 `MODEL_XRAY_KEY` **完全一致**；不一致的请求本地即拒、绝不转发 |
 | guard：端口被占用 | `--port 8622`（默认 8621） |
 | 成本维度 `N/A` / `skipped` | 站点没有公开价，或没给 `--price-input/--price-output`——降级为纯 token 统计，属正常；余额消耗请自行核对 |
-| 能力项 fail 但站方从没宣称过 | 只把站方确实宣称的能力放进 `--expect`（默认 `vision,tool`），其余去掉或用 `--expect none` |
+| 能力项 fail 但站方从没宣称过 | 只把站方确实宣称的能力放进 `--expect`（CLI 默认 `vision,tool`；Web 默认全不勾即 `--expect none`），其余去掉或用 `--expect none` |
 | 端点对请求报 400 且错误信息含 `temperature` | 部分网关/模型拒绝该参数；客户端会自动去参重发一次并在证据中披露 `temperatureDropped`，审计照常进行——参数校验失败不进入推理、不计费，不构成计费污染 |
 | 多个维度「未判定」且标题提示「端点/网关拒绝」 | 端点当时过载/限流（如 HTTP 503 system cpu overloaded），请求没进入推理。报告 notes 会汇总失败占比；建议错峰重测——工具不会把端点故障伪装成模型问题 |
 | Web 控制台保存 key 报 `403` 且提示 `x-model-xray-token` | 页面里的会话 token 与服务端不一致（控制台重启过）。控制台会自动重取 `/` 的 token 并重试一次；仍失败请刷新页面（Ctrl+R）。token 持久化在 `tmp/console-token`（已被 gitignore），正常情况下重启后旧标签页仍可用 |
-| 想跑得更省更快 | 不传 `--price-*` 与 `--claimed-context`；先 `--dry-run` 预估 |
-| cmd.exe 执行 web 壳生成的命令报错 | 该命令用单引号，请改用 PowerShell 或 bash（表单也有 cmd.exe 引号模式） |
+| 重启 Web 控制台后又要重填 Key | 页面录入的 Key 只存于服务进程内存（`keySource=page`），不落盘；重启后 `/api/status` 为 `keyConfigured:false` 属预期，在页面重新粘贴即可（也可直接随「一键检测」提交） |
+| 点「一键检测」后 Key 还留在密码框 | 说明 `/api/test` 未接收本次请求（如参数/目录校验 `400`、并发冲突 `409` 或服务异常），页面刻意保留 Key 供修正；看红色错误提示改好后重试即可，若服务端已接收成功则会自动清空密码框 |
+| 想跑得更省更快 | 不传 `--price-*` 与 `--claimed-context`；在「高级设置」勾「仅预演，不发送请求」预估 |
+| cmd.exe 执行 Web 预览命令报错 | 预览命令按单引号引用，请改用 PowerShell 或 bash 执行；cmd.exe 用户可先 `set MODEL_XRAY_KEY=你的key`，再把命令里参数外层的单引号替换为双引号 |
 | 构建失败 / 找不到 node | 安装 Node.js ≥ 22（https://nodejs.org） |
 
 ### 边界与注意
@@ -526,9 +533,9 @@ model-xray pricing-watch --base-url https://relay.example.com/v1 --model gpt-4o 
 - **掺假（换壳 / 轻量版冒充）**：用同家族的轻量版顶替旗舰模型——例如拿 `glm-5.3-flash` 冒充 `glm-5.3`。文档、模型自述、日常问答看起来都正常，常规使用极难察觉；只有对照「请求的模型名 vs 端点自述身份 / 应答指纹」的探针才抓得住。
 - **偷调倍率**：标价看着正常，后台却悄悄设一个不太夸张的倍率（如 1.5×）——单笔账单金额不大、倍率「不离谱」，靠肉眼对账单几乎发现不了；绝对对账（实测扣费 ÷（录入价格 × 自报 usage））才能定论实收；录入价 ÷ 当前公示价则能把「用户报价与官方价不一致」直接显示出来（列表价折扣是站内促销口径，另列）。
 
-推荐用 Web 控制台实测（见「Web 控制台」）：页面**可视化勾选**宣称能力、录入标称价格——声明得越全，探针跑得越深，且页面勾选能避免手写 CLI 参数的格式错误（漏项、拼错、分隔符不对）：勾错或漏勾宣称能力会让对应探针直接按「未宣称」放行或误报，从源头造成检测不准。计费核价只在录入价格后启用；想显示「录入价/当前公示价核对」，填写价格并让站点公开价表可读即可；列表价折扣还需站点公开列表价，否则如实标注不可得，不伪造数字。
+推荐用 Web 控制台实测（见「Web 控制台」）：展开「高级设置」**可视化勾选**站方确实宣称的能力、录入标称价格——声明得越全，探针跑得越深，且页面勾选能避免手写 CLI 参数的格式错误（漏项、拼错、分隔符不对）：勾错或漏勾宣称能力会让对应探针直接按「未宣称」放行或误报（Web 默认三项全不勾即 `--expect none`），从源头造成检测不准。「录入价/当前公示价」核对在录入输入与输出单价后启用；列表价折扣还需站点公开列表价，否则如实标注不可得，不伪造数字。实扣倍率须再勾「余额对账」。
 
-真实案例（见下图，取自 `reports/report-glm-5.3-2026-10-20_03-25-22`）：某中转站拿 `glm-5.3-flash` 冒充 `glm-5.3`，并把倍率设到 1.5×。一次「开始检测」即被抓：identity 6 次身份探针全部回显不符（请求 `glm-5.3`，上游回显 `glm-5.3-flash`，疑似换壳/换通道），billing 实扣倍率 1.5 > 1.5 → fail（封顶 30），另有 32/62 笔非流式空正文佐证——最终可信度总分 45 · 不通过（计费硬红线触发总分封顶）。页面上录入的标价完全正常；不录价格、不实测，这些问题根本不会浮出水面。（该案例使用余额对账模式；当前 `test` 默认给出「你填的单价÷站点现价」，不读余额。）
+真实案例（见下图，取自 `reports/report-glm-5.3-2026-10-20_03-25-22`）：某中转站拿 `glm-5.3-flash` 冒充 `glm-5.3`，并把倍率设到 1.5×。一次「一键检测」即被抓：identity 6 次身份探针全部回显不符（请求 `glm-5.3`，上游回显 `glm-5.3-flash`，疑似换壳/换通道），billing 实扣倍率 1.5 > 1.5 → fail（封顶 30），另有 32/62 笔非流式空正文佐证——最终可信度总分 45 · 不通过（计费硬红线触发总分封顶）。页面上录入的标价完全正常；不录价格、不实测，这些问题根本不会浮出水面。（该案例使用余额对账模式；当前 `test` 默认给出「你填的单价÷站点现价」，不读余额。）
 
 ![案例：`glm-5.3-flash` 冒充 `glm-5.3` 且倍率 1.5×——总分 45/100，不通过（端点已打码）](audit-case-glm-5.3.png)
 
@@ -540,17 +547,18 @@ model-xray pricing-watch --base-url https://relay.example.com/v1 --model gpt-4o 
 
 `npm run ui` 在 <http://127.0.0.1:8620>（默认端口，仅回环；自动打开浏览器）启动本地服务，把网页变成可执行的检测入口，两个标签页（「API 聚合」标签本版临时隐藏 · 后需迭代上线，见下）：
 
-1. **一次性检测** —— 页面内设置全部参数（端点/模型/标称上下文/宣称能力/seed/基线…），在本页 key 栏录入 API key（仅存本地服务进程内存、绝不回显；录入后直接点开始检测即生效），点开始即在本机真实运行 CLI，日志实时流式滚动；结束后评分卡原位渲染，并附 md/html/json 报告链接。模型检测默认开启（身份/质量/能力/上下文/时延）；计费核价为可选，录入站点价格后才启用（支持缓存读单价与超过阈值的二档阶梯价，二档可分别设置输入/输出/缓存读）。
+1. **模型检测** —— 首屏只放接口地址、API Key（密码框）、模型 ID 三项和大按钮「一键检测」，外加四个默认折叠框：「一键导入：粘贴 cURL 或配置文本」（仅解析填入本表单三项，不自动发请求、非渠道导入）、「高级设置」（标称上下文 / 宣称能力——默认全不勾即 `--expect none` / 价格与阶梯价、余额对账、公示倍率与 `quota_per_unit` / 参考端点与 `--fingerprint` 及样本数 / seed / 超时 / 质量轮数 / 基线 / 仅预演）、「任务实时输出与完整日志」（运行时自动展开、正常出评分卡后自动收起并滚到结果；异常或报告不可读时保持展开）、「查看可复制的 CLI 命令」（不含 `--key`，走环境变量）。Key 随检测请求提交并只存本地服务进程内存（绝不回显、不落日志、不进命令预览；重启控制台需重录），点「一键检测」在本机真实运行 CLI。默认实测身份、质量、token 计费形状与 TTFT；填标称上下文才跑上下文 needle、勾能力才测对应能力（未测项不进覆盖率分母）；录入输入+输出单价启用「录入价÷站点现价」核对（支持缓存读与二档阶梯价），勾「余额对账」才读余额算实扣倍率。评分卡展示大字「可信度总分：X」、一句话诚实结论（仅 `fail` 挂「不通过」、`unknown` 挂「未判定」，无「通过」徽标）、置顶异常要点（证据编号内联最多 12 条）、探针分项表、折叠「计费指标摘要（点击展开）」（含「计费与倍率」，`N/A` 附原因）、各探针折叠完整指标、折叠 findings/notes 与 md/html/json/基线链接；结论横幅优先读 JSON `overall`（`warn` 黄但 CLI 退出码仍可能是 0），读不到才按退出码兜底。
 2. **API 聚合与实时监控 —— 本版暂未上线（后需迭代）** —— 该标签已隐藏，控制台 `/api/gateway/*` 端点一律回 503；实现保留在功能开关之后。以下为上线后的设计行为：页面内按四步启动本地多渠道网关：① 配置渠道（名称 / 协议 —— 统一中转站、OpenAI 兼容或 Anthropic Messages —— / Base URL / API Key）并建立模型清单（「一键获取」由本机服务端请求上游 `/models` 列表 —— Key 不出本机 —— 或手动逐行添加：上游模型名 + 可选对外别名），可选为每个模型配置价格（输入/输出单价，$/百万 tokens；可选缓存读单价；可选超过阈值的长上下文二档价）以统计各模型费用；② 点「启动本地 API」生成接入地址与页面下发的虚拟客户端 Key；③ 实时监控每个渠道的用量（请求数、prompt/completion/缓存 token、费用）与异常告警；④ 让客户端指向该地址并使用虚拟 Key。渠道配置挂在控制台进程上：跨网关启停保留、启动前即可配置（控制台进程退出仍会丢失）。数据面：OpenAI 兼容渠道提供 `chat/completions`、`responses` 与 `models`；Anthropic 兼容渠道提供 `messages` 与 `messages/count_tokens`（认证走 `x-api-key` 或 Bearer）；统一中转站渠道接受以上全部请求，按客户端实际使用的格式原样转发 —— 适合同时支持 OpenAI 与 Anthropic 两种格式的中转站，无需区分。一个别名固定路由到一个渠道，不重试/不回退/不熔断；上游 3xx 一律拒绝；渠道 key 绝不落盘、绝不进日志。每个已转发请求记入本地账本（`reports/gateway-ledger.db`，仅元数据），控制台实时展示用量与异常告警（模型自述不符/错误率/截断/usage 异常/TTFT 偏高）——详见下文「API 网关：观测与数据保证」。
-3. **历史报告** —— 列出 `reports/` 下全部报告，任意 `report-*.json` 页内渲染评分卡，md/html 新标签打开。
+3. **检测报告** —— 列出 `reports/` 下全部报告：`baseline-*.json` 等基线在元信息里带「基线 · 」前缀、只给「打开 ↗」链接；只有 `report-*.json` 可点击文件名在页内渲染同一口径评分卡，md/html 新标签打开。
 
 注意：
 
+- 主题：默认浅色；右上角「切换深色 / 切换浅色」切换 `data-theme` 并把 `light`/`dark` 存入 `localStorage`（键 `mx-theme`），`<head>` 内联脚本在首绘前恢复，避免闪回浅色；动画遵循 `prefers-reduced-motion`。
 - `guard` 透明代理仅命令行可用（启动方式见上文「命令行运行（可选）」）：它要求客户端 key 与 `MODEL_XRAY_KEY` 完全一致，适合长期盯真实流量，也是当前唯一的长期监控路径（控制台内的实时用量/告警面板随「API 聚合」一并暂未上线，后需迭代）；控制台不托管 guard 进程。
 - 服务只绑定 127.0.0.1；所有写操作 API 都要求携带注入页面的会话 token（持久化在 `tmp/console-token`，已被 gitignore，重启后已打开的标签页仍可用）。报告文件仅从 `reports/` 提供，带扩展名白名单、路径穿越防护、32 MB 大小上限与沙箱 CSP（报告与控制台同源，绝不能让它执行脚本或读到控制台 token）。
-- 控制台的 `baseline` 只接受本仓库内的 `.json`（相对路径或仓库内绝对路径；UNC/网络路径一律拒绝）——该路径会交给本机子进程，绝不能让它指向机器上的任意文件。
-- key 只存于本地服务进程（或环境变量 `MODEL_XRAY_KEY`）；key 栏仅位于「模型检测」页；绝不写日志（敏感串脱敏）、绝不出现在命令预览里。
-- 旧的纯静态轻壳已移除；若页面脱离本地服务直接打开，会降级为只读提示（仍可预览可复制命令）。
+- 控制台的 `baseline` 只接受本仓库内的 `.json`（相对路径或仓库内绝对路径；UNC/网络路径一律拒绝）——该路径会交给本机子进程，绝不能让它指向机器上的任意文件。报告输出目录 `out` 必须在仓库内且不能等于仓库根目录本身（越界或 `.`/`..` 回 `400` 且不发出请求，密码框里刚输入的 Key 保留）。
+- key 只存于本地服务进程内存（或环境变量 `MODEL_XRAY_KEY`）；页面录入的 key 仅驻内存，重启 8620 服务后 `/api/status` 返回 `keyConfigured:false`，须在页面重录。key 栏与一键导入解析器仅位于「模型检测」页；key 绝不写日志（敏感串脱敏）、绝不出现在命令预览里。
+- 若页面脱离本地服务直接打开，会显示离线提示横幅（仍可预览可复制命令），检测与报告列表不可用；请用 `npm run ui` 打开的页面。
 
 ### API 网关：观测与数据保证
 
@@ -572,7 +580,7 @@ model-xray pricing-watch --base-url https://relay.example.com/v1 --model gpt-4o 
 
 ### 状态
 
-v0.2.0 —— `test` 与 `guard`（P2，仅命令行）均已可用；仓库内还提供可执行 Web 控制台（`npm run ui`，两个标签页：一次性检测 / 历史报告）。本地 API 聚合网关（多渠道模型别名路由，暂不重试/不回退；支持 OpenAI 兼容、Anthropic Messages 与统一中转站三种协议，含 OpenAI Responses 格式；已含本地账本、实时用量、可选模型价格与费用统计、异常告警）**已实现但本版临时停用**（「API 聚合」标签隐藏、`/api/gateway/*` 端点回 503）——后需迭代上线。尚未发布到 npm：请按「快速开始」从源码运行（发布后 `npx model-xray` 开箱即用）。本仓库承载 CLI 与版本化测试资产；检测报告生成在本机 `reports/`（已 gitignore，属运行数据，不入库）。
+v0.3.0 —— `test` 与 `guard`（P2，仅命令行）均已可用；仓库内还提供可执行 Web 控制台（`npm run ui`，两个可见标签页：模型检测 / 检测报告；浅色默认、右上角切深色并记忆 `mx-theme`，首屏三项 + 「一键检测」，一键导入仅解析填表，高级设置/日志/CLI 命令默认折叠，大字总分 + 红黄绿结论 + 异常要点置顶）。本地 API 聚合网关（多渠道模型别名路由，暂不重试/不回退；支持 OpenAI 兼容、Anthropic Messages 与统一中转站三种协议，含 OpenAI Responses 格式；已含本地账本、实时用量、可选模型价格与费用统计、异常告警）**已实现但本版临时停用**（「API 聚合」标签隐藏、`/api/gateway/*` 端点回 503）——后需迭代上线。尚未发布到 npm：请按「快速开始」从源码运行（发布后 `npx model-xray` 开箱即用）。本仓库承载 CLI 与版本化测试资产；检测报告生成在本机 `reports/`（已 gitignore，属运行数据，不入库）。
 
 ## License
 
